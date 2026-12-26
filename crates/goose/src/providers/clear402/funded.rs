@@ -105,7 +105,9 @@ pub(super) async fn buy(j: &Journal, api: &Gateway, body: Value) -> Result<Value
 pub(super) async fn settle(j: &Journal, api: &Gateway, mut b: Balance) -> Result<Value> {
     if let Stage::Paying(p) = &b.stage {
         let old = proofs(&b.token, b.amount)?;
-        let response = api.purchase(p, &b.token).await?;
+        let response = api.purchase(p, &b.token).await.map_err(|err| anyhow::anyhow!(
+            "{err}. Payment remains reserved. Use goose clear402 recover for the same request or goose clear402 cancel to verify cancellation before starting over"
+        ))?;
         let expected = format!("chatcmpl-{:.32}", hash(&format!("completion:{}", b.token)));
         ensure!(
             response["id"] == expected
@@ -168,7 +170,9 @@ pub(super) async fn settle(j: &Journal, api: &Gateway, mut b: Balance) -> Result
                 .is_some_and(|age| age < 86400),
             "Refresh outside recovery window. Preserve journal for manual review"
         );
-        let result = api.refresh(&refresh.key, &b.token).await?;
+        let result = api.refresh(&refresh.key, &b.token).await.map_err(|err| anyhow::anyhow!(
+            "{err}. Payment settled. Change refresh pending. Use goose clear402 recover within 24 hours of the first refresh attempt"
+        ))?;
         ensure!(
             asset(&result, "keyset_id") && result["amount"] == b.amount,
             "Unexpected refresh receipt"

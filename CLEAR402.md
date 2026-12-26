@@ -95,6 +95,19 @@ The last reply is replaced on the next successful purchase or new funding.
 If verification fails, preserve the journal and the keyring entry.
 Do not reload the original token or restore an outdated journal.
 
+### Reading errors
+
+An unpaid HTTP 413 means the request body is too large. Reduce the
+conversation history or enabled tools. No payment was submitted.
+
+After a paid request, Goose reports an output limit only when Clear402
+confirms the provider stopped for length. For a smaller edit, first
+verify cancellation of the original purchase. Invalid tool responses
+and unavailable providers have separate messages. An unexplained 502
+does not establish what happened. Check the balance and use the
+recovery commands above. A failed refresh follows settlement and
+requires recovery of the change, never a second purchase.
+
 ## Storage and trust
 
 The provider talks only to [Clear402](https://compute.safebox.dev).

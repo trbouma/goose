@@ -340,3 +340,75 @@ async fn clear402_expired_refresh_preserves_credit_for_review() {
     assert!(server.received_requests().await.unwrap().is_empty());
     assert!(matches!(load(&j).unwrap().stage, Stage::Refreshing(_)));
 }
+
+#[tokio::test]
+async fn clear402_failed_turn_reports_safe_reason_and_preserves_reservation() {
+    for (code, reason) in [
+        ("coding_output_limit", "reached its output limit"),
+        ("coding_invalid_response", "invalid coding response"),
+        ("provider_unavailable", "temporarily unavailable"),
+        ("untrusted_private_header", "without a confirmed cause"),
+    ] {
+        let dir = tempdir().unwrap();
+        let j = Journal::at(dir.path(), |_| Ok([5; 32])).unwrap();
+        let server = MockServer::start().await;
+        let api = Gateway::mock(server.uri());
+        Mock::given(wiremock::matchers::header_exists("X-Cashu"))
+            .respond_with(
+                ResponseTemplate::new(502)
+                    .insert_header("X-Clear402-Failure", code)
+                    .set_body_string("private upstream diagnostics"),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(any())
+            .respond_with(respond)
+            .mount(&server)
+            .await;
+        let token = token(2, "start");
+        deposit(&j, token.clone(), 2).unwrap();
+        let err = buy(&j, &api, body()).await.unwrap_err().to_string();
+        assert!(err.contains(reason) && err.contains("reserved"));
+        assert!(!err.contains("private") && !err.contains(&token));
+        let saved = load(&j).unwrap();
+        assert!(matches!(saved.stage, Stage::Paying(_)));
+        assert_eq!(saved.token, token);
+        assert_eq!(saved.amount, 2);
+        assert_eq!(
+            server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .filter(|r| r.headers.contains_key("X-Cashu"))
+                .count(),
+            1
+        );
+    }
+}
+
+#[tokio::test]
+async fn clear402_oversized_unpaid_request_keeps_balance_available() {
+    let dir = tempdir().unwrap();
+    let j = Journal::at(dir.path(), |_| Ok([3; 32])).unwrap();
+    let server = MockServer::start().await;
+    let api = Gateway::mock(server.uri());
+    Mock::given(wiremock::matchers::path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(413))
+        .mount(&server)
+        .await;
+    Mock::given(any())
+        .respond_with(respond)
+        .mount(&server)
+        .await;
+    deposit(&j, token(1, "one"), 1).unwrap();
+    let err = buy(&j, &api, body()).await.unwrap_err().to_string();
+    assert!(err.contains("Unpaid request too large"));
+    assert!(matches!(load(&j).unwrap().stage, Stage::Ready));
+    assert!(server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .all(|r| !r.headers.contains_key("X-Cashu")));
+}

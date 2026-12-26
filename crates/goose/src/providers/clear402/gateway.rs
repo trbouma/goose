@@ -23,11 +23,24 @@ async fn receive(request: RequestBuilder) -> Result<Value> {
         .send()
         .await
         .map_err(|_| anyhow!("Clear402 connection interrupted"))?;
-    ensure!(
-        response.status() == 200,
-        "Clear402 HTTP {}",
-        response.status().as_u16()
-    );
+    if response.status() != 200 {
+        // Never display arbitrary gateway messages, which may echo bearer material.
+        let status = response.status().as_u16();
+        let failure = response
+            .headers()
+            .get("X-Clear402-Failure")
+            .and_then(|h| h.to_str().ok());
+        let reason = match (status, failure) {
+            (502, Some("coding_output_limit")) => "The model reached its output limit. After verified cancellation, ask for a smaller edit",
+            (502, Some("coding_invalid_response")) => "The model returned an incomplete or invalid coding response",
+            (502, Some("provider_unavailable")) => "The model provider is temporarily unavailable",
+            (409, Some("purchase_cancelled")) => "The gateway reports cancellation. Run goose clear402 cancel to verify it",
+            (413, _) => "The request is too large. Reduce conversation history or enabled tools",
+            (502, _) => "The gateway failed without a confirmed cause",
+            _ => "Request failed",
+        };
+        anyhow::bail!("Clear402 HTTP {status}. {reason}");
+    }
     let mut data = Vec::new();
     while let Some(chunk) = response.chunk().await? {
         ensure!(
@@ -107,6 +120,7 @@ impl Gateway {
             quote = Some(q.to_owned());
         }
         let response = check.send().await?;
+        ensure!(response.status()!=413, "Clear402 HTTP 413. Unpaid request too large. Reduce conversation history or enabled tools");
         ensure!(
             response.status() == 402,
             "Expected unpaid challenge, received HTTP {}",

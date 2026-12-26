@@ -52,6 +52,15 @@ use std::sync::LazyLock;
 
 static REGISTRY: LazyLock<RwLock<ProviderRegistry>> = LazyLock::new(init_registry);
 
+fn register_clear402(registry: &mut ProviderRegistry, setting: Option<&str>) {
+    if setting == Some("1") {
+        registry.register_with_inventory::<super::clear402::Clear402Provider>(
+            false,
+            Some(super::inventory::registrations::refresh_only()),
+        );
+    }
+}
+
 fn init_registry() -> RwLock<ProviderRegistry> {
     oi_kit_providers::api_client::set_user_agent(reqwest::header::HeaderValue::from_static(
         concat!("goose/", env!("CARGO_PKG_VERSION")),
@@ -61,6 +70,11 @@ fn init_registry() -> RwLock<ProviderRegistry> {
             .expect("failed to load provider TLS config");
     let mut registry = ProviderRegistry::new(tls_config).with_providers(|registry| {
         use super::inventory::registrations;
+
+        register_clear402(
+            registry,
+            std::env::var("GOOSE_CLEAR402_DISCOVERY").as_deref().ok(),
+        );
 
         registry.register_agent(
             amp_acp::metadata(),
@@ -358,6 +372,22 @@ mod tests {
     use super::*;
     use crate::config::paths::Paths;
     use std::fs;
+
+    #[tokio::test]
+    async fn clear402_registration_requires_explicit_opt_in() {
+        let mut registry = ProviderRegistry::new(None);
+        registry.register::<OpenRouterProviderDef>(true);
+        for setting in [None, Some("0"), Some("invalid")] {
+            register_clear402(&mut registry, setting);
+            assert!(!registry.entries.contains_key("clear402"));
+        }
+        register_clear402(&mut registry, Some("1"));
+        let entry = &registry.entries["clear402"];
+        assert!(!entry.metadata().featured);
+        assert!(entry.supports_inventory_refresh());
+        assert_eq!(entry.create(vec![]).await.unwrap().get_name(), "clear402");
+        assert!(registry.entries["openrouter"].metadata().featured);
+    }
 
     #[tokio::test]
     async fn featured_providers_stay_a_short_list() {

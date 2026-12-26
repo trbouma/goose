@@ -25,6 +25,7 @@ pub mod catalog {
 pub mod chatgpt_codex;
 pub mod claude_acp;
 pub mod claude_code;
+pub mod clear402;
 pub(crate) mod cli_common;
 pub mod codex;
 pub mod codex_acp;

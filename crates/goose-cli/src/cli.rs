@@ -835,6 +835,14 @@ enum Command {
     #[command(about = "Configure goose settings")]
     Configure {},
 
+    /// Read public Clear402 prices without running a model or spending credits
+    #[command(name = "clear402-rates")]
+    Clear402Rates {
+        /// Include complete mint, unit and keyset identities in JSON
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Display goose configuration information
     #[command(about = "Display goose information")]
     Info {
@@ -1325,6 +1333,7 @@ fn get_command_name(command: &Option<Command>) -> &'static str {
     match command {
         Some(Command::Configure {}) => "configure",
         Some(Command::Doctor {}) => "doctor",
+        Some(Command::Clear402Rates { .. }) => "clear402-rates",
         Some(Command::Info { .. }) => "info",
         #[cfg(feature = "bundled-mcp")]
         Some(Command::Mcp { .. }) => "mcp",
@@ -2851,6 +2860,36 @@ pub async fn cli() -> anyhow::Result<()> {
         }
         Some(Command::Configure {}) => handle_configure().await,
         Some(Command::Doctor {}) => crate::commands::doctor::handle_doctor().await,
+        Some(Command::Clear402Rates { json }) => {
+            let rates = goose::providers::clear402::rates().await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&rates)?);
+            } else {
+                println!("Clear402 · advertised prices per call · discovery only");
+                for rate in rates {
+                    let label = rate.friendly_name.as_deref().unwrap_or(&rate.unit);
+                    let route = rate.route_id.as_deref().unwrap_or("default");
+                    let change = match rate.change {
+                        Some(c) => {
+                            let fee = c
+                                .max_fee
+                                .map(|n| format!(", fee cap {n}"))
+                                .unwrap_or_default();
+                            format!("change available, max tender {}{fee}", c.max_tender)
+                        }
+                        None => "exact payment".to_owned(),
+                    };
+                    let stub = if rate.paid_stub { " [stub]" } else { "" };
+                    let provider = rate.provider.as_deref().unwrap_or("ollama");
+                    println!(
+                        "{} · {provider} · {} {} · {route} · {change}{stub}",
+                        rate.model, rate.price, label
+                    );
+                    println!("  {} · {}", rate.mint, rate.unit);
+                }
+            }
+            Ok(())
+        }
         Some(Command::Info { verbose, check }) => handle_info(verbose, check).await,
         #[cfg(feature = "bundled-mcp")]
         Some(Command::Mcp { server }) => handle_mcp_command(server).await,
@@ -2977,6 +3016,17 @@ pub async fn cli() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clear402_rates_is_a_standalone_read_only_command() {
+        let cli = Cli::try_parse_from(["goose", "clear402-rates", "--json"]).unwrap();
+        assert_eq!(get_command_name(&cli.command), "clear402-rates");
+        assert!(matches!(
+            cli.command,
+            Some(Command::Clear402Rates { json: true })
+        ));
+        assert!(Cli::try_parse_from(["goose", "clear402-rates", "--token", "unused"]).is_err());
+    }
 
     #[test]
     fn run_reads_system_prompt_from_a_file() {

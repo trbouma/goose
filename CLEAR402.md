@@ -38,6 +38,9 @@ the amount you are prepared to spend. This is one local balance shared
 across sessions in the same Goose profile. The full remaining token goes
 to Clear402 on each purchase. The token itself limits total spending,
 including summaries and background inference in an enabled session.
+Goose skips automatic session titles for Clear402. Unnamed sessions
+keep their default name. Use `--name score-fix` to choose one yourself.
+Naming a session costs no credits.
 
 For a two-credit example, copy the token on your Mac and run these commands
 in a trusted terminal outside the agent.

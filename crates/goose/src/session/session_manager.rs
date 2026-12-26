@@ -676,6 +676,14 @@ impl SessionManager {
             return self.system_generated_name_update(id, name).await;
         }
 
+        // A title request would compete with the user's turn for the same prepaid token.
+        if provider
+            .as_ref()
+            .is_some_and(|p| p.get_name() == "clear402")
+        {
+            return Ok(None);
+        }
+
         let model = match provider {
             Some(provider) => {
                 let model_config = match session.model_config.clone() {
@@ -3892,6 +3900,36 @@ mod tests {
             .unwrap();
 
         assert_eq!(update.name, "investigate session naming with");
+    }
+
+    #[tokio::test]
+    async fn test_maybe_update_name_skips_clear402_before_model_lookup() {
+        let temp_dir = TempDir::new().unwrap();
+        let sm = SessionManager::new(temp_dir.path().to_path_buf());
+        let session = sm
+            .create_session(
+                temp_dir.path().to_path_buf(),
+                "New Chat".to_string(),
+                SessionType::User,
+                GooseMode::default(),
+            )
+            .await
+            .unwrap();
+        let provider = Arc::new(crate::providers::clear402::Clear402Provider);
+        for prompt in ["Fix the score", "Check the result"] {
+            sm.add_message(&session.id, &Message::user().with_text(prompt))
+                .await
+                .unwrap();
+            let update = sm
+                .maybe_update_name(&session.id, Some(provider.clone()))
+                .await
+                .unwrap();
+            assert!(update.is_none());
+        }
+        assert_eq!(
+            sm.get_session(&session.id, false).await.unwrap().name,
+            "New Chat"
+        );
     }
 
     #[tokio::test]

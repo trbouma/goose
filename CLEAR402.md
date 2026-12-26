@@ -108,6 +108,21 @@ does not establish what happened. Check the balance and use the
 recovery commands above. A failed refresh follows settlement and
 requires recovery of the change, never a second purchase.
 
+### Coding timeouts
+
+Goose waits up to 270 seconds for a Clear402 coding request, including a
+replay. It sends `X-Clear402-Coding: 1` on the Mistral chat request so
+the proxy can allow 240 seconds of upstream inactivity. Clear402 gives
+the model 180 seconds. Funding, cancellation and refresh retain their
+existing 120-second client timeout.
+
+A timeout during the unpaid challenge sends no credits. A timeout after
+submission leaves the payment reserved. Check `goose clear402 balance`
+and recover the saved operation or verify cancellation before starting
+again. The client distinguishes an inference timeout from a proxy timeout
+and its own deadline. Neither a timeout nor an HTTP error proves that
+a payment can safely be reused.
+
 ## Storage and trust
 
 The provider talks only to [Clear402](https://compute.safebox.dev).

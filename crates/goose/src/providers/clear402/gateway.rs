@@ -4,6 +4,7 @@ use reqwest::{header::HeaderValue, Client, RequestBuilder};
 use serde_json::{json, Value};
 use std::time::Duration;
 
+const CODING_TIMEOUT: Duration = Duration::from_secs(270);
 const CHAT: &str = "/v1/chat/completions?route=inference-mistral";
 const CANCEL: &str = "/v1/payments/cancel?route=inference-mistral";
 
@@ -18,11 +19,22 @@ fn private(value: &str) -> Result<HeaderValue> {
     Ok(v)
 }
 
+fn transport_error(error: reqwest::Error) -> anyhow::Error {
+    if error.is_timeout() {
+        anyhow!("Goose timed out waiting for Clear402")
+    } else {
+        anyhow!("Clear402 connection interrupted")
+    }
+}
+
+fn coding_request(request: RequestBuilder) -> RequestBuilder {
+    request
+        .header("X-Clear402-Coding", "1")
+        .timeout(CODING_TIMEOUT)
+}
+
 async fn receive(request: RequestBuilder) -> Result<Value> {
-    let mut response = request
-        .send()
-        .await
-        .map_err(|_| anyhow!("Clear402 connection interrupted"))?;
+    let mut response = request.send().await.map_err(transport_error)?;
     if response.status() != 200 {
         // Never display arbitrary gateway messages, which may echo bearer material.
         let status = response.status().as_u16();
@@ -31,6 +43,9 @@ async fn receive(request: RequestBuilder) -> Result<Value> {
             .get("X-Clear402-Failure")
             .and_then(|h| h.to_str().ok());
         let reason = match (status, failure) {
+            (504, Some("coding_timeout")) => "Clear402 timed out waiting for coding inference",
+            (504, Some("coding_proxy_timeout")) => "The reverse proxy timed out waiting for Clear402",
+            (504, _) => "Gateway timeout. The outcome is unknown",
             (502, Some("coding_output_limit")) => "The model reached its output limit. After verified cancellation, ask for a smaller edit",
             (502, Some("coding_invalid_response")) => "The model returned an incomplete or invalid coding response",
             (502, Some("provider_unavailable")) => "The model provider is temporarily unavailable",
@@ -42,7 +57,7 @@ async fn receive(request: RequestBuilder) -> Result<Value> {
         anyhow::bail!("Clear402 HTTP {status}. {reason}");
     }
     let mut data = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
+    while let Some(chunk) = response.chunk().await.map_err(transport_error)? {
         ensure!(
             data.len() + chunk.len() <= super::MAX_BYTES,
             "Oversized Clear402 response"
@@ -119,7 +134,15 @@ impl Gateway {
             check = check.header("X-Clear402-Change", q);
             quote = Some(q.to_owned());
         }
-        let response = check.send().await?;
+        let response = coding_request(check)
+            .send()
+            .await
+            .map_err(transport_error)
+            .map_err(|err| anyhow!("{err} during the unpaid challenge. No credits submitted"))?;
+        ensure!(
+            response.status() != 504,
+            "Clear402 HTTP 504. Unpaid challenge timed out. No credits submitted"
+        );
         ensure!(response.status()!=413, "Clear402 HTTP 413. Unpaid request too large. Reduce conversation history or enabled tools");
         ensure!(
             response.status() == 402,
@@ -155,7 +178,7 @@ impl Gateway {
         Ok(request)
     }
     pub async fn purchase(&self, p: &Purchase, token: &str) -> Result<Value> {
-        receive(self.payment(CHAT, p, token)?.json(&p.body)).await
+        receive(coding_request(self.payment(CHAT, p, token)?).json(&p.body)).await
     }
     pub async fn refresh(&self, key: &str, token: &str) -> Result<Value> {
         receive(
@@ -184,5 +207,31 @@ impl Gateway {
             "Unverified cancellation, payment remains reserved"
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wiremock::{matchers::any, Mock, MockServer, ResponseTemplate};
+
+    #[tokio::test]
+    async fn clear402_request_timeout_is_coding_only() {
+        let server = MockServer::start().await;
+        let gateway = Gateway::mock(server.uri());
+        let normal = gateway.client.post(server.uri()).build().unwrap();
+        assert!(normal.timeout().is_none());
+        let coding = coding_request(gateway.client.post(server.uri()))
+            .build()
+            .unwrap();
+        assert_eq!(coding.timeout(), Some(&Duration::from_secs(270)));
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(1)))
+            .mount(&server)
+            .await;
+        let slow =
+            coding_request(gateway.client.post(server.uri())).timeout(Duration::from_millis(40));
+        let error = receive(slow).await.unwrap_err();
+        assert!(error.to_string().contains("Goose timed out"));
     }
 }

@@ -195,6 +195,12 @@ async fn clear402_two_turns_recover_payment_and_refresh() {
     assert_eq!(load(&j).unwrap().amount, 0);
     assert!(buy(&j, &api, body()).await.is_err());
     let requests = server.received_requests().await.unwrap();
+    for req in &requests {
+        assert_eq!(
+            req.headers.contains_key("X-Clear402-Coding"),
+            req.url.path() == "/v1/chat/completions"
+        );
+    }
     let paid: Vec<_> = requests
         .iter()
         .filter(|r| r.headers.contains_key("Idempotency-Key"))
@@ -344,6 +350,9 @@ async fn clear402_expired_refresh_preserves_credit_for_review() {
 #[tokio::test]
 async fn clear402_failed_turn_reports_safe_reason_and_preserves_reservation() {
     for (code, reason) in [
+        ("coding_timeout", "timed out waiting for coding inference"),
+        ("coding_proxy_timeout", "reverse proxy timed out"),
+        ("generic_timeout", "outcome is unknown"),
         ("coding_output_limit", "reached its output limit"),
         ("coding_invalid_response", "invalid coding response"),
         ("provider_unavailable", "temporarily unavailable"),
@@ -355,7 +364,7 @@ async fn clear402_failed_turn_reports_safe_reason_and_preserves_reservation() {
         let api = Gateway::mock(server.uri());
         Mock::given(wiremock::matchers::header_exists("X-Cashu"))
             .respond_with(
-                ResponseTemplate::new(502)
+                ResponseTemplate::new(if code.ends_with("_timeout") { 504 } else { 502 })
                     .insert_header("X-Clear402-Failure", code)
                     .set_body_string("private upstream diagnostics"),
             )

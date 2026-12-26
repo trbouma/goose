@@ -1,5 +1,14 @@
-//! Read-only Clear402 discovery. A model ID can have several per-call offers.
+//! Clear402 discovery and explicitly funded coding turns. A model ID can have several per-call offers.
 //! Never map those prices into Goose's USD-per-token fields.
+mod funded;
+mod gateway;
+mod journal;
+#[cfg(test)]
+mod payments_tests;
+mod protocol;
+
+pub use funded::{command, Action};
+
 use super::api_client::TlsConfig;
 use super::base::{MessageStream, Provider, ProviderDef, ProviderDescriptor, ProviderMetadata};
 use crate::config::ExtensionConfig;
@@ -144,14 +153,25 @@ fn model_ids(rates: Vec<Rate>) -> Vec<String> {
     ids
 }
 
+pub(super) async fn check_offer(model: &str) -> Result<()> {
+    let body = funded::conversation(
+        &ModelConfig::new(model),
+        "Answer briefly.",
+        &[Message::user().with_text("Hello")],
+        &[],
+    )?;
+    gateway::Gateway::new()?.preflight(body, 1).await?;
+    Ok(())
+}
+
 pub struct Clear402Provider;
 
 impl ProviderDescriptor for Clear402Provider {
     fn metadata() -> ProviderMetadata {
         ProviderMetadata::new(
             "clear402",
-            "Clear402 (discovery only)",
-            "Browse prepaid model offers with goose clear402-rates. Inference is disabled.",
+            "Clear402",
+            "Discover offers with goose clear402-rates. Prepaid inference requires explicit spending opt-in.",
             "https://trbouma.github.io/clear402/api-reference/models/",
             vec![],
         )
@@ -185,14 +205,38 @@ impl Provider for Clear402Provider {
 
     async fn stream(
         &self,
-        _: &ModelConfig,
-        _: &str,
-        _: &[Message],
-        _: &[Tool],
+        model: &ModelConfig,
+        system: &str,
+        messages: &[Message],
+        tools: &[Tool],
     ) -> Result<MessageStream, ProviderError> {
-        Err(ProviderError::UsageError(
-            "Clear402 is discovery-only. Use goose clear402-rates to inspect offers.".into(),
-        ))
+        use oi_kit_providers::formats::openai;
+        if std::env::var("GOOSE_CLEAR402_SPEND").as_deref() != Ok("1") {
+            return Err(ProviderError::UsageError(
+                "Clear402 spending disabled. Use goose clear402-rates for discovery.".into(),
+            ));
+        }
+        let purchase = async {
+            let body = funded::conversation(model, system, messages, tools)?;
+            let store = journal::Journal::open(false)?;
+            funded::buy(&store, &gateway::Gateway::new()?, body).await
+        }
+        .await
+        .map_err(|e| {
+            ProviderError::UsageError(format!(
+                "{e}. Check goose clear402 balance before retrying."
+            ))
+        })?;
+        let message = openai::response_to_message(&purchase).map_err(|_| {
+            ProviderError::UsageError(
+                "Payment saved. Review goose clear402 last before continuing.".into(),
+            )
+        })?;
+        let usage = super::base::ProviderUsage::new(
+            protocol::MODEL.to_owned(),
+            openai::get_usage(&purchase),
+        );
+        Ok(super::base::stream_from_single_message(message, usage))
     }
 }
 

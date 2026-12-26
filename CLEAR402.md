@@ -1,20 +1,21 @@
-# Clear402 discovery in this Goose fork
+# Funded inference through Clear402
 
-Phase 1 lets you inspect advertised model prices without buying an answer.
-Use the binary built from this branch. An existing Goose installation
-does not include these commands.
+Use the CLI built from this fork. Ordinary Goose providers and API-key
+configuration stay available. Clear402 is hidden unless you opt in.
+The pilot supports **Mistral Small 3.2 24B through OpenRouter** on the
+`inference-mistral` offer at **one Clear Brazil Inference Credit per call**.
+
+## Discover offers for free
 
 ```sh
 goose clear402-rates
 goose clear402-rates --json
 ```
 
-The command explicitly requests the public catalog. It does not require
-provider registration. To include Clear402 in Goose's provider registry
-and enable model inventory discovery for one process, launch that process
-with `GOOSE_CLEAR402_DISCOVERY=1`. Leave the variable unset for normal use.
-Keep your current provider selected for coding. Clear402 refuses inference,
-including Goose's normal provider test prompt.
+Neither command opens the payment journal. Set
+`GOOSE_CLEAR402_DISCOVERY=1` to register the provider. Discovery alone
+cannot spend. The Clear402 configuration check sends an unpaid sample
+and expects a matching HTTP 402 challenge.
 
 ## Reading an offer
 
@@ -29,13 +30,83 @@ uses the mint and unit selector. A friendly credit name alone cannot
 identify a balance. These prices are for comparison only. They do not
 authorize spending or establish tool support.
 
-## Network boundary
+## Load a small allowance
 
-The adapter only reads [the model catalog](https://compute.safebox.dev/v1/models).
-It rejects redirects and responses larger than 1 MiB. It requires no API
-key, reads no wallet and never contacts a mint or inference backend.
-The catalog may change between requests. Goose's dollar-per-token
-pricing fields are not used to display credit prices.
+Use a build with the default system keyring enabled. Issue one ordinary
+cashuB token worth **1 to 10 Inference Credits** in OakGate. Choose only
+the amount you are prepared to spend. This is one local balance shared
+across sessions in the same Goose profile. The full remaining token goes
+to Clear402 on each purchase. The token itself limits total spending,
+including summaries and background inference in an enabled session.
+
+For a two-credit example, copy the token on your Mac and run these commands
+in a trusted terminal outside the agent.
+
+```sh
+pbpaste | goose clear402 fund --amount 2
+goose clear402 balance
+```
+
+Keep the token out of prompts, arguments, environment variables and
+project files. Clear the clipboard after loading. Goose checks the amount,
+mint, unit, full keyset and proof structure locally. Only settlement
+establishes spendability. Never spend another copy. Funding cannot
+overwrite a positive balance or pending operation. Load another token
+once the balance reaches zero. This pilot has no withdrawal or QR flow.
+
+## Run a coding session
+
+Start in a disposable project with minimal tools and manual approval.
+Limit tool access to that workspace. Run this command only when ready to
+spend. Leave the variables unset in your normal shell startup files.
+
+```sh
+GOOSE_CLEAR402_DISCOVERY=1 GOOSE_CLEAR402_SPEND=1 \
+  goose session --provider clear402 \
+  --model openrouter://mistralai/mistral-small-3.2-24b-instruct
+```
+
+Try asking Goose to inspect a small scoring function and explain a
+duplicate increment. A request to read a file costs one credit if the
+model replies with a tool call. Sending the result back for a diagnosis
+costs another. Goose controls tool permissions. A turn can contain
+multiple tool calls. Clear402 returns one complete response per purchase.
+The pilot accepts text and function tools. The gateway limits requests
+to 128 messages, 64 tools, 65,536 compact JSON characters and a 96 KiB
+body. Reduce enabled extensions or context if the unpaid check fails.
+
+## Recovery
+
+Run `goose clear402 balance` to see how much is available or reserved.
+A pending operation blocks new purchases across processes.
+
+| Situation | Command and effect |
+| --- | --- |
+| Lost payment reply | `goose clear402 recover` resubmits the saved request with its original token, quote and retry key. It may complete the original purchase. |
+| Interrupted change refresh | Use the same recovery command promptly, within 24 hours. Only the refresh is retried. After the window closes, preserve the journal for review. |
+| Unresolved purchase you want to stop | `goose clear402 cancel` releases the token only after verifying the gateway's zero-charge receipt for that specific payment. It cannot cancel a refresh. |
+| Review after a crash | `goose clear402 last` prints the last settled assistant message as JSON. Inspect the project and any prior tool effects before continuing. |
+
+Recovery never executes tools or inserts messages into a running session.
+The last reply is replaced on the next successful purchase or new funding.
+If verification fails, preserve the journal and the keyring entry.
+Do not reload the original token or restore an outdated journal.
+
+## Storage and trust
+
+The provider talks only to [Clear402](https://compute.safebox.dev).
+It checks the coding offer and unpaid challenge before attaching tender.
+It saves the payment before transmitting it, then saves the reply and
+validated change before requesting a free replacement through the Funding
+Gateway. Exact payment ends with a zero balance. Neither a customer
+provider API key nor a direct mint connection is needed.
+
+The encrypted file `clear402/balance.v1` in Goose's state directory
+uses a dedicated system keyring key. Keep both available. Encryption
+protects stored data but cannot isolate hostile code running with your
+user privileges. Goose's normal conversation history is separate. The
+gateway and mint can see the bearer tokens during assisted exchange.
+The model provider receives the code and tool results you include.
 
 [Clear402 model discovery](https://trbouma.github.io/clear402/api-reference/models/)
 · [Funded Software Development](https://trbouma.github.io/clear402/milestone-018/)

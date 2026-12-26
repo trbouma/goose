@@ -1,0 +1,174 @@
+use super::{journal::Purchase, protocol::*};
+use anyhow::{anyhow, ensure, Result};
+use reqwest::{header::HeaderValue, Client, RequestBuilder};
+use serde_json::{json, Value};
+use std::time::Duration;
+
+const CHAT: &str = "/v1/chat/completions?route=inference-mistral";
+const CANCEL: &str = "/v1/payments/cancel?route=inference-mistral";
+
+pub(super) struct Gateway {
+    origin: String,
+    client: Client,
+}
+
+fn private(value: &str) -> Result<HeaderValue> {
+    let mut v = HeaderValue::from_str(value).map_err(|_| anyhow!("Invalid payment header"))?;
+    v.set_sensitive(true);
+    Ok(v)
+}
+
+async fn receive(request: RequestBuilder) -> Result<Value> {
+    let mut response = request
+        .send()
+        .await
+        .map_err(|_| anyhow!("Clear402 connection interrupted"))?;
+    ensure!(
+        response.status() == 200,
+        "Clear402 HTTP {}",
+        response.status().as_u16()
+    );
+    let mut data = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        ensure!(
+            data.len() + chunk.len() <= super::MAX_BYTES,
+            "Oversized Clear402 response"
+        );
+        data.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&data).map_err(|_| anyhow!("Invalid Clear402 response"))
+}
+
+impl Gateway {
+    pub fn new() -> Result<Self> {
+        Ok(Self {
+            origin: "https://compute.safebox.dev".into(),
+            client: Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .retry(reqwest::retry::never())
+                .timeout(Duration::from_secs(120))
+                .build()?,
+        })
+    }
+    #[cfg(test)]
+    pub fn mock(origin: String) -> Self {
+        Self {
+            origin,
+            ..Self::new().unwrap()
+        }
+    }
+
+    pub async fn preflight(&self, body: Value, amount: u64) -> Result<Purchase> {
+        let t = receive(
+            self.client
+                .get(format!("{}/api/terms?route={ROUTE}", self.origin)),
+        )
+        .await?;
+        let coding = &t["coding"];
+        ensure!(
+            t["route_id"] == ROUTE
+                && t["model"] == MODEL
+                && t["price"] == 1
+                && t["paid_stub"] == false
+                && t["preview"] == false
+                && asset(&t, "keyset")
+                && coding["version"] == 1
+                && coding["tools"] == true
+                && coding["stream"] == false
+                && coding["early_reply"] == false,
+            "Clear402 coding offer unavailable or changed"
+        );
+        let mut check = self
+            .client
+            .post(format!("{}{CHAT}", self.origin))
+            .json(&body);
+        let mut quote = None;
+        if amount > 1 {
+            let q = t["change"]["quote"].as_str().unwrap_or_default();
+            ensure!(
+                q.len() == 64
+                    && q.bytes().all(|c| c.is_ascii_hexdigit())
+                    && t["change"]["max_tender"].as_u64().unwrap_or(0) >= amount,
+                "Change unavailable for this allowance"
+            );
+            let info = receive(self.client.get(format!("{}/info", self.origin))).await?;
+            ensure!(
+                info["funding_credits"]
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(|o| asset(o, "keyset_id")
+                        && o["fee"] == 0
+                        && o["max_amount"].as_u64().unwrap_or(0) >= amount - 1
+                        && o["refresh"] == REFRESH
+                        && o["recovery_seconds"] == 86400)),
+                "Change refresh unavailable"
+            );
+            check = check.header("X-Clear402-Change", q);
+            quote = Some(q.to_owned());
+        }
+        let response = check.send().await?;
+        ensure!(
+            response.status() == 402,
+            "Expected unpaid challenge, received HTTP {}",
+            response.status().as_u16()
+        );
+        let mut headers = response.headers().get_all("X-Cashu").iter();
+        let q = headers
+            .next()
+            .and_then(|h| h.to_str().ok())
+            .unwrap_or_default();
+        ensure!(
+            headers.next().is_none() && t["challenge"] == q,
+            "Conflicting payment challenge"
+        );
+        challenge(q)?;
+        Ok(Purchase {
+            body,
+            key: retry_key(),
+            quote,
+        })
+    }
+
+    fn payment(&self, path: &str, p: &Purchase, token: &str) -> Result<RequestBuilder> {
+        let mut request = self
+            .client
+            .post(format!("{}{path}", self.origin))
+            .header("X-Cashu", private(token)?)
+            .header("Idempotency-Key", private(&p.key)?);
+        if let Some(q) = &p.quote {
+            request = request.header("X-Clear402-Change", q);
+        }
+        Ok(request)
+    }
+    pub async fn purchase(&self, p: &Purchase, token: &str) -> Result<Value> {
+        receive(self.payment(CHAT, p, token)?.json(&p.body)).await
+    }
+    pub async fn refresh(&self, key: &str, token: &str) -> Result<Value> {
+        receive(
+            self.client
+                .post(format!("{}{REFRESH}", self.origin))
+                .header("Idempotency-Key", private(key)?)
+                .json(&json!({"token":token})),
+        )
+        .await
+    }
+    pub async fn cancel(&self, p: &Purchase, token: &str) -> Result<()> {
+        let receipt = receive(self.payment(CANCEL, p, token)?.json(&json!({}))).await?;
+        let a = hash(&p.key);
+        let b = hash(token);
+        // Clear402 hashes the Python JSON representation, including separator spaces.
+        let binding = match &p.quote {
+            Some(q) => format!(r#"["cancel-v1", "{a}", "{b}", "{q}"]"#),
+            None => format!(
+                r#"["cancel-exact-v1", "{a}", "{b}", "{ROUTE}", "{MINT}", "{UNIT}", "{KEYSET}", 1]"#
+            ),
+        };
+        ensure!(
+            receipt["status"] == "cancelled"
+                && receipt["charged"] == 0
+                && receipt["binding"] == hash(&binding),
+            "Unverified cancellation, payment remains reserved"
+        );
+        Ok(())
+    }
+}

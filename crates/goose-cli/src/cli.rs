@@ -830,10 +830,34 @@ enum RecipeCommand {
 }
 
 #[derive(Subcommand)]
+enum Clear402Command {
+    /// Load a single Inference Credit token from piped stdin
+    Fund {
+        #[arg(long,value_parser=clap::value_parser!(u64).range(1..=10))]
+        amount: u64,
+    },
+    /// Inspect the local allowance without displaying tokens
+    Balance,
+    /// Resume the saved purchase or change refresh without executing tools
+    Recover,
+    /// Request verified cancellation of an unresolved payment
+    Cancel,
+    /// Inspect the last completed assistant message as JSON
+    Last,
+}
+
+#[derive(Subcommand)]
 enum Command {
     /// Configure goose settings
     #[command(about = "Configure goose settings")]
     Configure {},
+
+    /// Manage the prepaid Clear402 coding allowance
+    #[command(name = "clear402")]
+    Clear402 {
+        #[command(subcommand)]
+        action: Clear402Command,
+    },
 
     /// Read public Clear402 prices without running a model or spending credits
     #[command(name = "clear402-rates")]
@@ -1333,6 +1357,7 @@ fn get_command_name(command: &Option<Command>) -> &'static str {
     match command {
         Some(Command::Configure {}) => "configure",
         Some(Command::Doctor {}) => "doctor",
+        Some(Command::Clear402 { .. }) => "clear402",
         Some(Command::Clear402Rates { .. }) => "clear402-rates",
         Some(Command::Info { .. }) => "info",
         #[cfg(feature = "bundled-mcp")]
@@ -2860,6 +2885,17 @@ pub async fn cli() -> anyhow::Result<()> {
         }
         Some(Command::Configure {}) => handle_configure().await,
         Some(Command::Doctor {}) => crate::commands::doctor::handle_doctor().await,
+        Some(Command::Clear402 { action }) => {
+            use goose::providers::clear402::{command, Action};
+            command(match action {
+                Clear402Command::Fund { amount } => Action::Fund(amount),
+                Clear402Command::Balance => Action::Balance,
+                Clear402Command::Recover => Action::Recover,
+                Clear402Command::Cancel => Action::Cancel,
+                Clear402Command::Last => Action::Last,
+            })
+            .await
+        }
         Some(Command::Clear402Rates { json }) => {
             let rates = goose::providers::clear402::rates().await?;
             if json {
@@ -3016,6 +3052,23 @@ pub async fn cli() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clear402_allowance_commands_keep_tokens_off_argv() {
+        for cmd in ["balance", "last", "recover", "cancel"] {
+            assert!(Cli::try_parse_from(["goose", "clear402", cmd]).is_ok());
+        }
+        for (n, valid) in [("0", false), ("1", true), ("10", true), ("11", false)] {
+            assert_eq!(
+                Cli::try_parse_from(["goose", "clear402", "fund", "--amount", n]).is_ok(),
+                valid
+            );
+        }
+        assert!(Cli::try_parse_from([
+            "goose", "clear402", "fund", "--amount", "2", "--token", "unused"
+        ])
+        .is_err());
+    }
 
     #[test]
     fn clear402_rates_is_a_standalone_read_only_command() {

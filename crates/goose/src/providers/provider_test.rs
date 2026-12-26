@@ -10,6 +10,9 @@ pub async fn test_provider_configuration(
     toolshim_enabled: bool,
     toolshim_model: Option<String>,
 ) -> Result<()> {
+    if provider_name == "clear402" {
+        return super::clear402::check_offer(model).await;
+    }
     let model_config = crate::model_config::model_config_from_user_config(provider_name, model)?
         .with_max_tokens(Some(50))
         .with_toolshim(toolshim_enabled)

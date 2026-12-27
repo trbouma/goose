@@ -71,11 +71,11 @@ fn number(data: &Cbor, name: &str) -> Result<u64> {
         .and_then(|v| u64::try_from(v).ok())
         .ok_or_else(invalid)
 }
-pub(super) fn challenge(data: &str) -> Result<()> {
+pub(super) fn challenge(data: &str, amount: u64) -> Result<()> {
     let q = decode(data, "creqA")?;
     ensure!(
         q.as_map().is_some_and(|m| m.len() == 3)
-            && number(&q, "a")? == 1
+            && number(&q, "a")? == amount
             && field(&q, "u")?.as_text() == Some(UNIT)
             && field(&q, "m")?
                 .as_array()

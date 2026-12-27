@@ -1,4 +1,4 @@
-use super::{journal::Purchase, protocol::*};
+use super::{journal::Purchase, metered, protocol::*};
 use anyhow::{anyhow, ensure, Result};
 use reqwest::{header::HeaderValue, Client, RequestBuilder};
 use serde_json::{json, Value};
@@ -34,7 +34,7 @@ fn coding_request(request: RequestBuilder) -> RequestBuilder {
 }
 
 async fn receive(request: RequestBuilder) -> Result<Value> {
-    let mut response = request.send().await.map_err(transport_error)?;
+    let response = request.send().await.map_err(transport_error)?;
     if response.status() != 200 {
         // Never display arbitrary gateway messages, which may echo bearer material.
         let status = response.status().as_u16();
@@ -56,6 +56,10 @@ async fn receive(request: RequestBuilder) -> Result<Value> {
         };
         anyhow::bail!("Clear402 HTTP {status}. {reason}");
     }
+    read_json(response).await
+}
+
+async fn read_json(mut response: reqwest::Response) -> Result<Value> {
     let mut data = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(transport_error)? {
         ensure!(
@@ -85,6 +89,84 @@ impl Gateway {
             origin,
             ..Self::new().unwrap()
         }
+    }
+
+    async fn check_refresh(&self, amount: u64) -> Result<()> {
+        let info = receive(self.client.get(format!("{}/info", self.origin))).await?;
+        ensure!(
+            info["funding_credits"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|o| asset(o, "keyset_id")
+                    && o["fee"] == 0
+                    && o["max_amount"].as_u64().unwrap_or(0) >= amount - 1
+                    && o["refresh"] == REFRESH
+                    && o["recovery_seconds"] == 86400)),
+            "Change refresh unavailable"
+        );
+        Ok(())
+    }
+
+    pub async fn metered_offer(&self) -> Result<Value> {
+        let catalog = receive(self.client.get(format!(
+            "{}/v1/models?operation=metered-coding",
+            self.origin
+        )))
+        .await?;
+        let offer = catalog["data"]
+            .as_array()
+            .and_then(|v| v.iter().find(|o| o["route_id"] == metered::ROUTE))
+            .ok_or_else(|| anyhow!("Metered DeepSeek coding unavailable"))?;
+        metered::validate_offer(offer)?;
+        Ok(offer.clone())
+    }
+
+    pub async fn metered_preflight(
+        &self,
+        mut body: Value,
+        amount: u64,
+        cap: u64,
+    ) -> Result<Purchase> {
+        let cap = cap.min(amount);
+        let offer = self.metered_offer().await?;
+        ensure!(
+            offer["max_tender"].as_u64().is_some_and(|v| v >= amount),
+            "Metered allowance too large"
+        );
+        let bound = metered::input_bound(&body)?;
+        ensure!(bound+4<=cap*1000,"Context exceeds the {cap}-credit ceiling. Reduce tools or history. No payment submitted");
+        if amount > 1 {
+            self.check_refresh(amount).await?;
+        }
+        body["max_charge"] = json!(cap);
+        ensure!(
+            body.to_string().len() < 96 * 1024,
+            "Metered coding context too large"
+        );
+        let response = coding_request(self.client.post(format!(
+            "{}{}",
+            self.origin,
+            metered::CHAT
+        )))
+        .json(&body)
+        .send()
+        .await
+        .map_err(transport_error)?;
+        ensure!(
+            response.status() == 402,
+            "Metered quote HTTP {}. No payment submitted",
+            response.status().as_u16()
+        );
+        let mut headers = response.headers().get_all("X-Cashu").iter();
+        challenge(
+            headers
+                .next()
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default(),
+            cap,
+        )?;
+        ensure!(headers.next().is_none(), "Duplicate challenge");
+        let q = read_json(response).await?;
+        metered::purchase(body, &offer, q, bound, cap)
     }
 
     pub async fn preflight(&self, body: Value, amount: u64) -> Result<Purchase> {
@@ -120,17 +202,7 @@ impl Gateway {
                     && t["change"]["max_tender"].as_u64().unwrap_or(0) >= amount,
                 "Change unavailable for this allowance"
             );
-            let info = receive(self.client.get(format!("{}/info", self.origin))).await?;
-            ensure!(
-                info["funding_credits"]
-                    .as_array()
-                    .is_some_and(|a| a.iter().any(|o| asset(o, "keyset_id")
-                        && o["fee"] == 0
-                        && o["max_amount"].as_u64().unwrap_or(0) >= amount - 1
-                        && o["refresh"] == REFRESH
-                        && o["recovery_seconds"] == 86400)),
-                "Change refresh unavailable"
-            );
+            self.check_refresh(amount).await?;
             check = check.header("X-Clear402-Change", q);
             quote = Some(q.to_owned());
         }
@@ -158,11 +230,12 @@ impl Gateway {
             headers.next().is_none() && t["challenge"] == q,
             "Conflicting payment challenge"
         );
-        challenge(q)?;
+        challenge(q, 1)?;
         Ok(Purchase {
             body,
             key: retry_key(),
             quote,
+            metering: None,
         })
     }
 
@@ -173,12 +246,31 @@ impl Gateway {
             .header("X-Cashu", private(token)?)
             .header("Idempotency-Key", private(&p.key)?);
         if let Some(q) = &p.quote {
-            request = request.header("X-Clear402-Change", q);
+            request = request.header(
+                if p.metering.is_some() {
+                    "X-Clear402-Metered"
+                } else {
+                    "X-Clear402-Change"
+                },
+                private(q)?,
+            );
         }
         Ok(request)
     }
     pub async fn purchase(&self, p: &Purchase, token: &str) -> Result<Value> {
-        receive(coding_request(self.payment(CHAT, p, token)?).json(&p.body)).await
+        receive(
+            coding_request(self.payment(
+                if p.metering.is_some() {
+                    metered::CHAT
+                } else {
+                    CHAT
+                },
+                p,
+                token,
+            )?)
+            .json(&p.body),
+        )
+        .await
     }
     pub async fn refresh(&self, key: &str, token: &str) -> Result<Value> {
         receive(
@@ -190,11 +282,19 @@ impl Gateway {
         .await
     }
     pub async fn cancel(&self, p: &Purchase, token: &str) -> Result<()> {
-        let receipt = receive(self.payment(CANCEL, p, token)?.json(&json!({}))).await?;
+        let request = if p.metering.is_some() {
+            self.payment(metered::CANCEL, p, token)?
+        } else {
+            self.payment(CANCEL, p, token)?.json(&json!({}))
+        };
+        let receipt = receive(request).await?;
         let a = hash(&p.key);
         let b = hash(token);
         // Clear402 hashes the Python JSON representation, including separator spaces.
         let binding = match &p.quote {
+            Some(q) if p.metering.is_some() => {
+                format!(r#"["cancel-metered-v1", "{a}", "{b}", "{q}"]"#)
+            }
             Some(q) => format!(r#"["cancel-v1", "{a}", "{b}", "{q}"]"#),
             None => format!(
                 r#"["cancel-exact-v1", "{a}", "{b}", "{ROUTE}", "{MINT}", "{UNIT}", "{KEYSET}", 1]"#

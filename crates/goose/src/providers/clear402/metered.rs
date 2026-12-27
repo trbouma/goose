@@ -1,0 +1,168 @@
+use super::{
+    journal::Purchase,
+    protocol::{asset, hash, retry_key},
+};
+use anyhow::{ensure, Context, Result};
+use serde_json::{json, Value};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub(super) const MODEL: &str = "numes-btc://deepseek/deepseek-v4.1-flash-1017";
+pub(super) const ROUTE: &str = "metered-numes-deepseek-1017-coding";
+pub(super) const CHAT: &str = "/v1/chat/completions?route=metered-numes-deepseek-1017-coding";
+pub(super) const CANCEL: &str = "/v1/payments/cancel?route=metered-numes-deepseek-1017-coding";
+
+// Clear402 binds requests with Python json.dumps(sort_keys=True), including
+// ASCII escaping and separator spaces. The compact input bound uses raw UTF-8.
+pub(super) fn wire(value: &Value) -> String {
+    let mut sorted = value.clone();
+    sorted.sort_all_objects();
+    let mut out = String::new();
+    let mut string = false;
+    let mut escaped = false;
+    for c in sorted.to_string().chars() {
+        if !(' '..='~').contains(&c) {
+            for unit in c.encode_utf16(&mut [0; 2]) {
+                out.push_str(&format!("\\u{unit:04x}"));
+            }
+        } else {
+            out.push(c);
+            if c == '"' && !escaped {
+                string = !string;
+            }
+            if !string && matches!(c, ',' | ':') {
+                out.push(' ');
+            }
+        }
+        escaped = c == '\\' && !escaped;
+    }
+    out
+}
+
+pub(super) fn validate_offer(o: &Value) -> Result<()> {
+    let coding = &o["coding"];
+    ensure!(
+        o["route_id"] == ROUTE
+            && o["model"] == MODEL
+            && o["provider"] == "numes-btc"
+            && asset(o, "keyset")
+            && o["pricing"] == "metered-v1"
+            && o["denominator"] == 1000000
+            && o["input_per_million"] == 1000
+            && o["output_per_million"] == 4000
+            && o["rounding"] == "ceil_total"
+            && o["prompt_overhead"] == 256
+            && o["output_limit"] == 1024
+            && coding["version"] == 1
+            && coding["tools"] == true
+            && coding["stream"] == false
+            && coding["early_reply"] == false,
+        "Unexpected metered coding offer or rates"
+    );
+    let mut unsigned = o.clone();
+    unsigned
+        .as_object_mut()
+        .context("Missing offer")?
+        .remove("rate_version");
+    ensure!(
+        o["rate_version"] == hash(&wire(&json!([unsigned]))),
+        "Invalid rate version"
+    );
+    Ok(())
+}
+pub(super) fn input_bound(body: &Value) -> Result<u64> {
+    ensure!(
+        body["model"] == MODEL && body.get("max_charge").is_none(),
+        "Invalid coding request"
+    );
+    Ok(body.to_string().len() as u64 + 256)
+}
+fn payload(body: &Value) -> Result<Value> {
+    let mut data = body.clone();
+    data.as_object_mut()
+        .context("Invalid coding request")?
+        .remove("max_charge");
+    Ok(data)
+}
+pub(super) fn purchase(
+    body: Value,
+    offer: &Value,
+    q: Value,
+    bound: u64,
+    cap: u64,
+) -> Result<Purchase> {
+    let quote = q["quote"].as_str().context("Missing metered quote")?;
+    let terms = &q["terms"];
+    let expiry = terms["expires_at"]
+        .as_u64()
+        .context("Missing quote expiry")?;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    let (stamp, signature) = quote.split_once('.').context("Malformed quote")?;
+    ensure!(
+        expiry > now
+            && expiry <= now + 330
+            && stamp == expiry.to_string()
+            && signature.len() == 64
+            && signature.bytes().all(|b| b.is_ascii_hexdigit()),
+        "Invalid or expired metered quote"
+    );
+    let requested = body
+        .get("max_tokens")
+        .or_else(|| body.get("max_completion_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(1024);
+    let limit = requested.min(1024).min((cap * 1000 - bound) / 4);
+    let mut expected = offer.clone();
+    expected["input_bound"] = json!(bound);
+    expected["max_tokens"] = json!(limit);
+    expected["expires_at"] = json!(expiry);
+    expected["max_charge"] = json!(cap);
+    expected["request_digest"] = json!(hash(&wire(&json!([payload(&body)?]))));
+    ensure!(
+        limit > 0 && terms == &expected,
+        "Mismatched coding quote. No payment submitted"
+    );
+    Ok(Purchase {
+        body,
+        key: retry_key(),
+        quote: Some(quote.to_owned()),
+        metering: Some(expected),
+    })
+}
+pub(super) fn completion_id(p: &Purchase, token: &str) -> Result<String> {
+    let operation = json!([
+        "metered-coding-v1",
+        hash(&p.key),
+        hash(token),
+        p.quote,
+        wire(&payload(&p.body)?),
+        p.body["max_charge"]
+    ]);
+    Ok(format!("chatcmpl-{:.32}", hash(&wire(&operation))))
+}
+pub(super) fn verify(p: &Purchase, t: &Value, token: &str, r: &Value) -> Result<u64> {
+    ensure!(
+        r["metering"] == *t && r["model"] == MODEL && r["id"] == completion_id(p, token)?,
+        "Mismatched metered receipt"
+    );
+    let usage = &r["usage"];
+    let i = usage["prompt_tokens"]
+        .as_u64()
+        .context("Missing input usage")?;
+    let o = usage["completion_tokens"]
+        .as_u64()
+        .context("Missing output usage")?;
+    ensure!(
+        i > 0
+            && i <= t["input_bound"].as_u64().unwrap_or(0)
+            && o > 0
+            && o <= t["max_tokens"].as_u64().unwrap_or(0)
+            && usage["total_tokens"] == i + o,
+        "Invalid metered usage"
+    );
+    let charge = (i + 4 * o).div_ceil(1000);
+    ensure!(
+        charge <= t["max_charge"].as_u64().unwrap_or(0),
+        "Charge exceeds metered ceiling"
+    );
+    Ok(charge)
+}

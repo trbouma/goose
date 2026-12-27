@@ -17,6 +17,8 @@ pub(super) struct Purchase {
     pub body: Value,
     pub key: String,
     pub quote: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metering: Option<Value>,
 }
 
 #[derive(Serialize, Deserialize)]

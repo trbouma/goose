@@ -3,6 +3,7 @@
 mod funded;
 mod gateway;
 mod journal;
+mod metered;
 #[cfg(test)]
 mod payments_tests;
 mod protocol;
@@ -160,7 +161,13 @@ pub(super) async fn check_offer(model: &str) -> Result<()> {
         &[Message::user().with_text("Hello")],
         &[],
     )?;
-    gateway::Gateway::new()?.preflight(body, 1).await?;
+    let api = gateway::Gateway::new()?;
+    if model == metered::MODEL {
+        api.metered_preflight(body, protocol::LIMIT, protocol::LIMIT)
+            .await?;
+    } else {
+        api.preflight(body, 1).await?;
+    }
     Ok(())
 }
 
@@ -232,10 +239,8 @@ impl Provider for Clear402Provider {
                 "Payment saved. Review goose clear402 last before continuing.".into(),
             )
         })?;
-        let usage = super::base::ProviderUsage::new(
-            protocol::MODEL.to_owned(),
-            openai::get_usage(&purchase),
-        );
+        let usage =
+            super::base::ProviderUsage::new(model.model_name.clone(), openai::get_usage(&purchase));
         Ok(super::base::stream_from_single_message(message, usage))
     }
 }

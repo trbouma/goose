@@ -831,6 +831,8 @@ enum RecipeCommand {
 
 #[derive(Subcommand)]
 enum Clear402Command {
+    /// Inspect the DeepSeek metered coding offer without opening the journal
+    Metered,
     /// Load a single Inference Credit token from piped stdin
     Fund {
         #[arg(long,value_parser=clap::value_parser!(u64).range(1..=10))]
@@ -2889,6 +2891,7 @@ pub async fn cli() -> anyhow::Result<()> {
             use goose::providers::clear402::{command, Action};
             command(match action {
                 Clear402Command::Fund { amount } => Action::Fund(amount),
+                Clear402Command::Metered => Action::Metered,
                 Clear402Command::Balance => Action::Balance,
                 Clear402Command::Recover => Action::Recover,
                 Clear402Command::Cancel => Action::Cancel,
@@ -3055,7 +3058,7 @@ mod tests {
 
     #[test]
     fn clear402_allowance_commands_keep_tokens_off_argv() {
-        for cmd in ["balance", "last", "recover", "cancel"] {
+        for cmd in ["balance", "last", "recover", "cancel", "metered"] {
             assert!(Cli::try_parse_from(["goose", "clear402", cmd]).is_ok());
         }
         for (n, valid) in [("0", false), ("1", true), ("10", true), ("11", false)] {

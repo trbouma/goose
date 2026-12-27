@@ -1,6 +1,7 @@
 use super::{
     gateway::Gateway,
     journal::{Balance, Journal, Refresh, Stage},
+    metered,
     protocol::*,
 };
 use crate::conversation::message::Message;
@@ -24,8 +25,8 @@ pub(super) fn conversation(
     tools: &[Tool],
 ) -> Result<Value> {
     ensure!(
-        model.model_name == MODEL,
-        "Select the supported Clear402 Mistral Small model"
+        matches!(model.model_name.as_str(), MODEL | metered::MODEL),
+        "Choose Clear402 Mistral Small or metered DeepSeek 1017"
     );
     let mut config = model.clone();
     config.request_params = None;
@@ -38,7 +39,7 @@ pub(super) fn conversation(
         &ImageFormat::OpenAi,
         false,
     )?;
-    body["model"] = json!(MODEL);
+    body["model"] = json!(model.model_name);
     body["stream"] = json!(false);
     if system.trim().is_empty() {
         let turns = body["messages"]
@@ -83,6 +84,18 @@ pub(super) fn load(j: &Journal) -> Result<Balance> {
 }
 
 pub(super) async fn buy(j: &Journal, api: &Gateway, body: Value) -> Result<Value> {
+    let cap = std::env::var("GOOSE_CLEAR402_MAX_CHARGE")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok());
+    buy_with_cap(j, api, body, cap).await
+}
+
+pub(super) async fn buy_with_cap(
+    j: &Journal,
+    api: &Gateway,
+    body: Value,
+    cap: Option<u64>,
+) -> Result<Value> {
     let mut b = load(j)?;
     ensure!(
         matches!(b.stage, Stage::Ready),
@@ -96,7 +109,14 @@ pub(super) async fn buy(j: &Journal, api: &Gateway, body: Value) -> Result<Value
         "This turn already settled. Inspect goose clear402 last before continuing"
     );
     proofs(&b.token, b.amount)?;
-    let purchase = api.preflight(body, b.amount).await?;
+    let purchase = if body["model"] == metered::MODEL {
+        let cap = cap
+            .filter(|n| (1..=LIMIT).contains(n))
+            .context("Set GOOSE_CLEAR402_MAX_CHARGE to 1–10 credits per metered turn")?;
+        api.metered_preflight(body, b.amount, cap).await?
+    } else {
+        api.preflight(body, b.amount).await?
+    };
     b.stage = Stage::Paying(purchase);
     j.save(&b)?;
     settle(j, api, b).await
@@ -108,13 +128,19 @@ pub(super) async fn settle(j: &Journal, api: &Gateway, mut b: Balance) -> Result
         let response = api.purchase(p, &b.token).await.map_err(|err| anyhow::anyhow!(
             "{err}. Payment remains reserved. Use goose clear402 recover for the same request or goose clear402 cancel to verify cancellation before starting over"
         ))?;
-        let expected = format!("chatcmpl-{:.32}", hash(&format!("completion:{}", b.token)));
+        let charge = if let Some(terms) = &p.metering {
+            metered::verify(p, terms, &b.token, &response)?
+        } else {
+            let expected = format!("chatcmpl-{:.32}", hash(&format!("completion:{}", b.token)));
+            ensure!(
+                response["id"] == expected && response["model"] == MODEL,
+                "Mismatched completion"
+            );
+            1
+        };
         ensure!(
-            response["id"] == expected
-                && response["object"] == "chat.completion"
-                && response["model"] == MODEL
-                && response.get("ticket").is_none(),
-            "Mismatched completion"
+            response["object"] == "chat.completion" && response.get("ticket").is_none(),
+            "Invalid completion"
         );
         let choices = &response["choices"];
         ensure!(
@@ -126,9 +152,22 @@ pub(super) async fn settle(j: &Journal, api: &Gateway, mut b: Balance) -> Result
                 ),
             "Invalid coding response"
         );
-        let answer = json!({"model":MODEL,"choices":choices});
-        let id = fingerprint(&p.body);
-        if b.amount == 1 {
+        let mut answer = json!({"model":response["model"],"choices":choices});
+        if p.metering.is_some() {
+            answer["usage"] = response["usage"].clone();
+            answer["charged"] = json!(charge);
+        }
+        let mut original = p.body.clone();
+        original
+            .as_object_mut()
+            .context("Invalid purchase")?
+            .remove("max_charge");
+        let id = fingerprint(&original);
+        let remaining = b
+            .amount
+            .checked_sub(charge)
+            .context("Charge exceeds balance")?;
+        if remaining == 0 && p.metering.is_none() {
             ensure!(
                 response.get("payment").is_none()
                     && (response.get("settlement").is_none()
@@ -143,24 +182,30 @@ pub(super) async fn settle(j: &Journal, api: &Gateway, mut b: Balance) -> Result
                 response["settlement"] == "settled"
                     && asset(paid, "keyset")
                     && paid["received"] == b.amount
-                    && paid["charged"] == 1
-                    && paid["change"] == b.amount - 1
+                    && paid["charged"] == charge
+                    && paid["change"] == remaining
                     && paid.get("fee").is_none_or(|f| f == 0),
                 "Invalid change receipt"
             );
-            let change = paid["change_token"].as_str().context("Missing change")?;
-            ensure!(
-                old.is_disjoint(&proofs(change, b.amount - 1)?),
-                "Overlapping change proofs"
-            );
-            b.token = change.to_owned();
-            b.stage = Stage::Refreshing(Refresh {
-                key: retry_key(),
-                started: now()?,
-            });
+            if remaining == 0 {
+                ensure!(paid.get("change_token").is_none(), "Unexpected change");
+                b.token.clear();
+                b.stage = Stage::Ready;
+            } else {
+                let change = paid["change_token"].as_str().context("Missing change")?;
+                ensure!(
+                    old.is_disjoint(&proofs(change, remaining)?),
+                    "Overlapping change proofs"
+                );
+                b.token = change.to_owned();
+                b.stage = Stage::Refreshing(Refresh {
+                    key: retry_key(),
+                    started: now()?,
+                });
+            }
         }
         b.last = Some((id, answer));
-        b.amount -= 1;
+        b.amount = remaining;
         j.save(&b)?;
     }
     if let Stage::Refreshing(refresh) = &b.stage {
@@ -203,6 +248,7 @@ pub(super) async fn cancel(j: &Journal, api: &Gateway, mut b: Balance) -> Result
 pub enum Action {
     Fund(u64),
     Balance,
+    Metered,
     Recover,
     Cancel,
     Last,
@@ -210,8 +256,16 @@ pub enum Action {
 
 pub async fn command(action: Action) -> Result<()> {
     use std::io::{IsTerminal, Read};
+    if matches!(action, Action::Metered) {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&Gateway::new()?.metered_offer().await?)?
+        );
+        return Ok(());
+    }
     let j = Journal::open(matches!(action, Action::Fund(_)))?;
     match action {
+        Action::Metered => unreachable!(),
         Action::Fund(amount) => {
             ensure!(
                 !std::io::stdin().is_terminal(),
@@ -231,6 +285,14 @@ pub async fn command(action: Action) -> Result<()> {
                 Stage::Refreshing(_) => "reserved for change refresh",
             };
             println!("{} Inference Credits {state}", b.amount);
+            if let Some((_, reply)) = b.last.filter(|(_, v)| v.get("charged").is_some()) {
+                println!(
+                    "Last metered turn used {} credits ({} input, {} output tokens)",
+                    reply["charged"],
+                    reply["usage"]["prompt_tokens"],
+                    reply["usage"]["completion_tokens"]
+                );
+            }
         }
         Action::Recover => {
             let b = load(&j)?;

@@ -421,3 +421,267 @@ async fn clear402_oversized_unpaid_request_keeps_balance_available() {
         .iter()
         .all(|r| !r.headers.contains_key("X-Cashu")));
 }
+
+fn deepseek() -> Value {
+    conversation(
+        &ModelConfig::new(metered::MODEL),
+        "Inspect the game.",
+        &[Message::user().with_text("Fix scoring")],
+        &[tool()],
+    )
+    .unwrap()
+}
+
+fn offer() -> Value {
+    let mut o = json!({"route_id":metered::ROUTE,"model":metered::MODEL,"provider":"numes-btc","mint":MINT,"unit":UNIT,"keyset":KEYSET,"pricing":"metered-v1","denominator":1000000,"input_per_million":1000,"output_per_million":4000,"rounding":"ceil_total","prompt_overhead":256,"max_tender":1000,"output_limit":1024,"coding":{"version":1,"tools":true,"stream":false,"early_reply":false}});
+    o["rate_version"] = json!(hash(&metered::wire(&json!([o]))));
+    o
+}
+
+#[test]
+fn clear402_python_binding_and_legacy_journal() {
+    let b = json!({"model":metered::MODEL,"messages":[{"role":"user","content":"Café 🦆: a,b"}],"stream":false});
+    assert_eq!(
+        hash(&metered::wire(&json!([b]))),
+        "d544d8891986f182046c725cdef3a1c6fb6e9c6bdb4ecae597d1e6dba9128738"
+    );
+    let mut p: journal::Purchase =
+        serde_json::from_value(json!({"body":b,"key":"key","quote":"quote"})).unwrap();
+    assert!(p.metering.is_none());
+    p.body["max_charge"] = json!(3);
+    assert_eq!(
+        metered::completion_id(&p, "token").unwrap(),
+        "chatcmpl-9850bf19741950bd1bb5a7d0cc032aa9"
+    );
+}
+
+fn metered_server(req: &Request) -> ResponseTemplate {
+    metered_reply(req, false)
+}
+fn metered_reply(req: &Request, overcharge: bool) -> ResponseTemplate {
+    let ok = ResponseTemplate::new(200);
+    match req.url.path() {
+        "/v1/models" => {
+            assert_eq!(req.url.query(), Some("operation=metered-coding"));
+            ok.set_body_json(json!({"data":[offer()]}))
+        }
+        "/v1/chat/completions" => {
+            assert_eq!(
+                req.url.query(),
+                Some("route=metered-numes-deepseek-1017-coding")
+            );
+            assert!(!req.headers.contains_key("X-Clear402-Change"));
+            let mut data: Value = req.body_json().unwrap();
+            let cap = data
+                .as_object_mut()
+                .unwrap()
+                .remove("max_charge")
+                .unwrap()
+                .as_u64()
+                .unwrap();
+            let bound = metered::input_bound(&data).unwrap();
+            let mut t = offer();
+            t["input_bound"] = json!(bound);
+            t["max_charge"] = json!(cap);
+            t["request_digest"] = json!(hash(&metered::wire(&json!([data]))));
+            t["max_tokens"] = json!(1024.min((cap * 1000 - bound) / 4));
+            if !req.headers.contains_key("X-Cashu") {
+                let expiry = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs()
+                    + 300;
+                t["expires_at"] = json!(expiry);
+                let challenge = format!(
+                    "creqA{}",
+                    encode(cbor!({"m"=>[MINT],"u"=>UNIT,"a"=>cap}).unwrap())
+                );
+                return ResponseTemplate::new(402)
+                    .insert_header("X-Cashu", challenge)
+                    .set_body_json(
+                        json!({"terms":t,"quote":format!("{expiry}.{}","a".repeat(64))}),
+                    );
+            }
+            let quote = req.headers["X-Clear402-Metered"].to_str().unwrap();
+            t["expires_at"] = json!(quote.split_once('.').unwrap().0.parse::<u64>().unwrap());
+            let token_in = req.headers["X-Cashu"].to_str().unwrap();
+            let p = journal::Purchase {
+                body: req.body_json().unwrap(),
+                key: req.headers["Idempotency-Key"].to_str().unwrap().into(),
+                quote: Some(quote.into()),
+                metering: None,
+            };
+            let first = token_in == token(4, "original");
+            let mut r = reply(&token(if first { 2 } else { 1 }, "start"));
+            r["model"] = json!(metered::MODEL);
+            r["settlement"] = json!("settled");
+            r["id"] = json!(metered::completion_id(&p, token_in).unwrap());
+            r["metering"] = t;
+            r["usage"] = json!({"prompt_tokens":401,"completion_tokens":150,"total_tokens":551});
+            r["payment"] = json!({"mint":MINT,"unit":UNIT,"keyset":KEYSET,"received":if first{4}else{2},"charged":2,"change":if first{2}else{0}});
+            if first {
+                r["payment"]["change_token"] = json!(token(2, "new"))
+            }
+            if overcharge {
+                r["payment"]["charged"] = json!(3);
+                r["payment"]["change"] = json!(1);
+                r["payment"]["change_token"] = json!(token(1, "short"));
+            }
+            ok.set_body_json(r)
+        }
+        REFRESH => ok.set_body_json(
+            json!({"mint":MINT,"unit":UNIT,"keyset_id":KEYSET,"amount":2,"token":token(2,"fresh")}),
+        ),
+        "/v1/payments/cancel" => {
+            assert_eq!(
+                req.url.query(),
+                Some("route=metered-numes-deepseek-1017-coding")
+            );
+            let binding = hash(&metered::wire(&json!([
+                "cancel-metered-v1",
+                hash(req.headers["Idempotency-Key"].to_str().unwrap()),
+                hash(req.headers["X-Cashu"].to_str().unwrap()),
+                req.headers["X-Clear402-Metered"].to_str().unwrap()
+            ])));
+            ok.set_body_json(json!({"status":"cancelled","charged":0,"binding":binding}))
+        }
+        _ => respond(req),
+    }
+}
+
+#[tokio::test]
+async fn clear402_metered_tool_recovery_and_exact_payment() {
+    let dir = tempdir().unwrap();
+    let open = || Journal::at(dir.path(), |_| Ok([1; 32])).unwrap();
+    let server = MockServer::start().await;
+    let api = Gateway::mock(server.uri());
+    let j = open();
+    deposit(&j, token(4, "original"), 4).unwrap();
+    for path in ["/v1/chat/completions", REFRESH] {
+        Mock::given(wiremock::matchers::path(path))
+            .and(wiremock::matchers::header_exists("Idempotency-Key"))
+            .respond_with(ResponseTemplate::new(503))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+    }
+    Mock::given(any())
+        .respond_with(metered_server)
+        .mount(&server)
+        .await;
+    assert!(buy_with_cap(&j, &api, deepseek(), None).await.is_err());
+    assert!(server.received_requests().await.unwrap().is_empty());
+    assert!(buy_with_cap(&j, &api, deepseek(), Some(3)).await.is_err());
+    assert!(matches!(load(&j).unwrap().stage, Stage::Paying(_)));
+    drop(j);
+    let j = open();
+    assert!(settle(&j, &api, load(&j).unwrap()).await.is_err());
+    assert!(matches!(load(&j).unwrap().stage, Stage::Refreshing(_)));
+    drop(j);
+    let j = open();
+    let r = settle(&j, &api, load(&j).unwrap()).await.unwrap();
+    assert_eq!(r["charged"], 2);
+    assert_eq!(r["usage"]["total_tokens"], 551);
+    assert_eq!(load(&j).unwrap().token, token(2, "fresh"));
+    assert!(buy_with_cap(&j, &api, deepseek(), Some(4)).await.is_err());
+    let assistant = openai::response_to_message(&r).unwrap();
+    let messages = [
+        Message::user().with_text("Fix scoring"),
+        assistant,
+        Message::user().with_tool_response(
+            "call_1",
+            Ok(CallToolResult::success(vec![ContentBlock::text(
+                "score++; score++;",
+            )])),
+        ),
+    ];
+    let next = conversation(
+        &ModelConfig::new(metered::MODEL),
+        "Inspect the game.",
+        &messages,
+        &[tool()],
+    )
+    .unwrap();
+    let answer = buy_with_cap(&j, &api, next, Some(3)).await.unwrap();
+    assert_eq!(answer["choices"][0]["finish_reason"], "stop");
+    assert_eq!(load(&j).unwrap().amount, 0);
+    let requests = server.received_requests().await.unwrap();
+    let paid: Vec<_> = requests
+        .iter()
+        .filter(|r| r.headers.contains_key("X-Cashu"))
+        .collect();
+    assert_eq!(paid.len(), 3);
+    for h in ["X-Clear402-Metered", "Idempotency-Key", "X-Cashu"] {
+        assert_eq!(paid[0].headers[h], paid[1].headers[h]);
+    }
+    assert_eq!(paid[0].body, paid[1].body);
+}
+
+#[tokio::test]
+async fn clear402_metered_guards_and_cancel() {
+    let server = MockServer::start().await;
+    Mock::given(any())
+        .respond_with(metered_server)
+        .mount(&server)
+        .await;
+    let api = Gateway::mock(server.uri());
+    let mut bad = offer();
+    bad["input_per_million"] = json!(1001);
+    assert!(metered::validate_offer(&bad).is_err());
+    let mut large = deepseek();
+    large["messages"][0]["content"] = json!("x".repeat(8000));
+    assert!(api.metered_preflight(large, 7, 10).await.is_err());
+    let p = api.metered_preflight(deepseek(), 4, 3).await.unwrap();
+    let t = p.metering.as_ref().unwrap();
+    let tok = token(4, "original");
+    let mut r = api.purchase(&p, &tok).await.unwrap();
+    assert_eq!(metered::verify(&p, t, &tok, &r).unwrap(), 2);
+    r["usage"]["total_tokens"] = json!(550);
+    assert!(metered::verify(&p, t, &tok, &r).is_err());
+    r["usage"] = json!({"prompt_tokens":400,"completion_tokens":150,"total_tokens":550});
+    assert_eq!(metered::verify(&p, t, &tok, &r).unwrap(), 1);
+    r["metering"]["max_charge"] = json!(4);
+    assert!(metered::verify(&p, t, &tok, &r).is_err());
+    api.cancel(&p, &tok).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "Explicit opt-in for a public unpaid coding quote"]
+async fn clear402_public_metered_challenge() {
+    let p = Gateway::new()
+        .unwrap()
+        .metered_preflight(deepseek(), 10, 4)
+        .await
+        .unwrap();
+    assert_eq!(p.metering.unwrap()["prompt_overhead"], 256);
+}
+
+#[tokio::test]
+async fn clear402_metered_overcharge_stays_reserved() {
+    let dir = tempdir().unwrap();
+    let j = Journal::at(dir.path(), |_| Ok([9; 32])).unwrap();
+    let server = MockServer::start().await;
+    let api = Gateway::mock(server.uri());
+    Mock::given(wiremock::matchers::header_exists("X-Cashu"))
+        .respond_with(|req: &Request| metered_reply(req, true))
+        .mount(&server)
+        .await;
+    Mock::given(any())
+        .respond_with(metered_server)
+        .mount(&server)
+        .await;
+    deposit(&j, token(4, "original"), 4).unwrap();
+    let error = buy_with_cap(&j, &api, deepseek(), Some(3))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("Invalid change receipt"));
+    let saved = load(&j).unwrap();
+    assert!(matches!(saved.stage, Stage::Paying(_)));
+    assert_eq!(saved.amount, 4);
+    assert!(server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .all(|req| req.url.path() != REFRESH));
+}

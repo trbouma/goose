@@ -2,7 +2,8 @@
 
 Use the CLI built from this fork. Ordinary Goose providers and API-key
 configuration stay available. Clear402 is hidden unless you opt in.
-The pilot supports **Mistral Small 3.2 24B through OpenRouter** on the
+Choose [metered DeepSeek via Numes BTC](#metered-deepseek-coding) or
+**Mistral Small 3.2 24B through OpenRouter** on the
 `inference-mistral` offer at **one Clear Brazil Inference Credit per call**.
 
 ## Discover offers for free
@@ -77,6 +78,47 @@ multiple tool calls. Clear402 returns one complete response per purchase.
 The pilot accepts text and function tools. The gateway limits requests
 to 128 messages, 64 tools, 65,536 compact JSON characters and a 96 KiB
 body. Reduce enabled extensions or context if the unpaid check fails.
+
+## Metered DeepSeek coding
+
+Run `goose clear402 metered` to inspect the live coding offer without opening
+your balance or buying inference. The same DeepSeek model may appear in
+`clear402-rates` at a fixed price for chat. Goose uses only
+`metered-numes-deepseek-1017-coding` for this model. It never switches
+between the two prices or falls back to Mistral.
+
+For a funded session, choose a maximum charge per model turn in whole
+credits from 1 to 10. The following example allows up to **5 credits per
+turn**. Each response, including a request for a tool, is a separate
+purchase. Multiple turns can consume the full balance.
+
+```sh
+GOOSE_CLEAR402_DISCOVERY=1 GOOSE_CLEAR402_SPEND=1 \
+  GOOSE_CLEAR402_MAX_CHARGE=5 \
+  goose session --provider clear402 \
+  --model numes-btc://deepseek/deepseek-v4.1-flash-1017
+```
+
+Goose checks the Numes BTC coding offer, mint, unit, keyset and rates.
+It requests an unpaid quote capped at the smaller of your per-turn limit
+and remaining allowance. The gateway sees the conversation and available
+tool definitions during quoting. Keep secrets out of the workspace.
+
+The pilot accepts 1,000 credits per million input tokens and 4,000 per
+million output tokens. The quote reserves room for one input token per
+byte of compact request JSON plus 256 tokens, with up to 1,024 output
+tokens. A large context can reduce the output limit or prevent a quote.
+Try fewer extensions or a fresh session if the context exceeds your cap.
+
+For settlement, Goose checks the saved terms and token counts, then
+rounds up `(input + 4 × output) / 1,000` once per response. For example,
+317 input and 63 output tokens cost one credit. Run `goose clear402 balance`
+to see the last metered charge, token counts and remaining credits.
+Nonzero change is refreshed through the same funding gateway as Mistral.
+
+Recovery uses the saved quote, cap, route and retry key even if the
+environment changes. Keep using this build for pending metered purchases.
+An older build cannot interpret metered recovery data.
 
 ## Recovery
 

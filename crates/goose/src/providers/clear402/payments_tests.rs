@@ -1100,3 +1100,185 @@ fn clear402_inspection_summary_respects_edits_and_distinct_reads() {
     metered::fit_context(&mut edited, &offer(), 100).unwrap();
     assert_eq!(edited, next);
 }
+
+fn rating_history() -> Value {
+    let mut b = deepseek();
+    b["messages"][0]["content"] = json!("s".repeat(7300));
+    b["messages"][1]["content"] =
+        json!("Finish the victory screen\n- Award stars by moves\n- Reset the rating on restart");
+    b["tools"][0]["function"]["name"] = json!("shell");
+    let mut edit = b["tools"][0].clone();
+    edit["function"]["name"] = json!("edit");
+    b["tools"].as_array_mut().unwrap().push(edit);
+    for i in 0..9 {
+        if i == 2 || i == 5 {
+            let code = if i == 2 {
+                ".star-rating { display: block; }"
+            } else {
+                "<span id='rating-message'></span>"
+            };
+            add_step(
+                &mut b,
+                "edit",
+                json!({"path":"index.html","before":"old","after":format!("{}{}"," ".repeat(3200),code)}),
+                "Edited index.html (1 lines -> 3 lines)",
+            );
+        } else {
+            add_step(
+                &mut b,
+                "shell",
+                json!({"command":format!("sed -n '1,{}p' index.html; echo ---; grep -n victory index.html",i+5)}),
+                &format!("section {i} {}", "x".repeat(2400)),
+            );
+        }
+    }
+    b
+}
+
+#[tokio::test]
+async fn clear402_renewal_restores_room_for_rating_assignment() {
+    let server = MockServer::start().await;
+    Mock::given(any())
+        .respond_with(|req: &Request| coding_reply(req, false, true))
+        .mount(&server)
+        .await;
+    let api = Gateway::mock(server.uri());
+    let original = rating_history();
+    let p = api
+        .metered_preflight(original.clone(), 1791, 2000)
+        .await
+        .unwrap();
+    assert_eq!(p.body["max_charge"], 1791);
+    assert_eq!(p.metering.unwrap()["max_tokens"], 1024);
+    assert_eq!(p.body["tools"], original["tools"]);
+    let m = p.body["messages"].as_array().unwrap();
+    let old = original["messages"].as_array().unwrap();
+    assert_eq!(&m[..2], &old[..2]);
+    assert_eq!(&m[m.len() - 2..], &old[old.len() - 2..]);
+    assert_eq!(m.len(), 6);
+    let note = m[3]["content"].as_str().unwrap();
+    for detail in [
+        "Goose local handoff",
+        "2 confirmed file changes",
+        "index.html",
+        ".star-rating",
+        "rating-message",
+        "Reset the rating",
+    ] {
+        assert!(note.contains(detail), "{note}");
+    }
+    assert!(!note.contains("section 0"));
+    assert_eq!(m[2]["tool_calls"][0]["id"], m[3]["tool_call_id"]);
+    let large = api
+        .metered_preflight(original.clone(), 10000, 10000)
+        .await
+        .unwrap();
+    assert_eq!(large.body["messages"], original["messages"]);
+    assert!(server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .all(|r| !r.headers.contains_key("X-Cashu")));
+}
+
+#[tokio::test]
+async fn clear402_renewed_turn_replays_without_rebuilding_the_handoff() {
+    verify_saved_turn(rating_history(), 1791).await;
+}
+
+#[test]
+fn clear402_renewal_keeps_unconfirmed_actions_and_parallel_results() {
+    let mut b = rating_history();
+    add_step(
+        &mut b,
+        "edit",
+        json!({"path":"other.rs","after":"sensitive"}),
+        "The tool call returned the following error: denied",
+    );
+    add_step(
+        &mut b,
+        "shell",
+        json!({"command":"make deploy"}),
+        "unknown outcome",
+    );
+    let m = b["messages"].as_array_mut().unwrap();
+    let start = m.len() - 4;
+    m.push(json!({"role":"assistant","tool_calls":[{"id":"a"},{"id":"b"}]}));
+    for id in ["b", "a"] {
+        m.push(json!({"role":"tool","tool_call_id":id,"content":"latest"}));
+    }
+    let retained = m[start..].to_vec();
+    assert!(renewal::renew(&mut b));
+    let m = b["messages"].as_array().unwrap();
+    assert!(m.ends_with(&retained));
+    assert!(!m[3]["content"].as_str().unwrap().contains("sensitive"));
+    assert!(!renewal::renew(&mut b));
+}
+
+#[test]
+fn clear402_renewal_respects_message_limit_and_unaffordable_instructions() {
+    let mut b = deepseek();
+    for _ in 0..65 {
+        add_step(
+            &mut b,
+            "shell",
+            json!({"command":"grep -n score index.html"}),
+            "score",
+        );
+    }
+    metered::fit_context(&mut b, &offer(), 100).unwrap();
+    assert_eq!(b["messages"].as_array().unwrap().len(), 6);
+    let mut large = deepseek();
+    large["messages"][1]["content"] = json!("a".repeat(9000));
+    let original = large.clone();
+    metered::fit_context(&mut large, &offer(), 7).unwrap();
+    assert_eq!(original, large);
+    assert!(metered::output_budget(&offer(), 7, metered::input_bound(&large).unwrap()).is_err());
+}
+
+#[tokio::test]
+async fn clear402_renewal_keeps_unrelated_history_trimmed_and_refuses_tiny_budget() {
+    let server = MockServer::start().await;
+    Mock::given(any())
+        .respond_with(|req: &Request| coding_reply(req, false, true))
+        .mount(&server)
+        .await;
+    let api = Gateway::mock(server.uri());
+    let mut body = rating_history();
+    add_step(
+        &mut body,
+        "shell",
+        json!({"command":"run-tests"}),
+        &"test log".repeat(2500),
+    );
+    add_step(
+        &mut body,
+        "shell",
+        json!({"command":"head -n 3 index.html"}),
+        "latest",
+    );
+    let dir = tempdir().unwrap();
+    let j = Journal::at(dir.path(), |_| Ok([1; 32])).unwrap();
+    deposit(&j, bundle(1791, "start"), 1791).unwrap();
+    let error = buy_with_cap(&j, &api, body.clone(), Some(100))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("No payment submitted"));
+    let balance = load(&j).unwrap();
+    assert_eq!(balance.amount, 1791);
+    assert!(matches!(balance.stage, Stage::Ready));
+    let p = api.metered_preflight(body, 1791, 2000).await.unwrap();
+    let m = p.body["messages"].as_array().unwrap();
+    assert!(m.iter().any(renewal::is_handoff));
+    assert_eq!(m.last().unwrap()["content"], "latest");
+    assert!(p.body.to_string().contains("run-tests"));
+    assert!(p.body.to_string().contains("earlier tool output omitted"));
+    assert_eq!(p.metering.unwrap()["max_tokens"], 1024);
+    assert!(server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .all(|r| !r.headers.contains_key("X-Cashu")));
+}

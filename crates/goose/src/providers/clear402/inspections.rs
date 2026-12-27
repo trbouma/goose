@@ -121,7 +121,7 @@ fn progress(reads: &[Read]) -> Option<String> {
     ))
 }
 
-fn reported_edit(pair: &[Value]) -> bool {
+pub(super) fn reported_edit(pair: &[Value]) -> bool {
     let Some([tool]) = pair[0]["tool_calls"].as_array().map(Vec::as_slice) else {
         return false;
     };

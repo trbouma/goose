@@ -8,6 +8,7 @@ mod metered;
 #[cfg(test)]
 mod payments_tests;
 mod protocol;
+mod renewal;
 
 pub use funded::{command, Action};
 

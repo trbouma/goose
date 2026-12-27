@@ -156,18 +156,40 @@ boundaries. The note is omitted if it cannot fit. The usual trimming
 pass can still shorten other older results over 640 bytes to roughly
 256 bytes at each end. The newest tool result group stays intact.
 
-No separate summary purchase or progress database is needed. The note
-counts toward normal model input. Instructions, tool definitions, calls,
-arguments and the local transcript are preserved. Run
-`goose clear402 balance` to see whether Goose adjusted the last settled
-turn’s tool context.
+### Automatic context renewal
 
-A missing middle section may contain relevant code. Ask for a targeted
-reread before editing if needed. When the remaining context still leaves
-too little room, the quote can allow a shorter reply. If no output fits,
-Goose stops before payment. Start a fresh session with a short progress
-note or fewer extensions. Trimming cannot guarantee an assignment will
-finish within the allowance.
+On a new metered DeepSeek turn, Goose tries ordinary trimming first. If
+the estimate still leaves fewer than 512 output tokens (or the smaller
+requested reply), Goose tries a shorter handoff. It also tries renewal
+when history exceeds 128 messages or the compact request is too large.
+For example, with 1,791 credits left at 100× rates and a 2,000-credit
+ceiling, the maximum is 1,791. An input bound above 15,862 leaves fewer
+than 512 output tokens.
+
+Goose builds the handoff locally from completed tool exchanges since the
+latest user message. It counts recognized inspections, describes up to
+four recent confirmed edits or writes with brief excerpts, and lists
+requirements to check against the current files. These are verification
+targets. A successful edit alone does not prove a feature is complete.
+Goose keeps the full user request, system instructions, tool definitions
+and latest tool exchange, including parallel results. The handoff replaces
+older history only in the outgoing request. The local session stays intact.
+
+For example, if the game already has star styles and HTML, the handoff can
+show both edits and remind the model to check rating thresholds and reset
+behavior. The model can then focus on the missing JavaScript.
+
+Renewal makes no separate model call and starts no new session. The
+handoff counts toward the usual input charge. Goose uses the shorter
+request only if it saves space. `goose clear402 balance` reports context
+adjustments for the most recent settled turn. This includes both trimming
+and renewal.
+
+An excerpt may omit relevant code. Use a targeted reread when necessary.
+If instructions, tool definitions or recent results still leave too little
+room, the quote may allow a shorter answer. If no output fits, Goose
+stops before payment. A fresh session or fewer tools may still be needed.
+Renewal does not increase your cap or guarantee completion.
 
 Recovery reuses the exact saved request. It never trims a pending turn.
 Goose remembers both the original and submitted versions of the last

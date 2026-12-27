@@ -51,8 +51,8 @@ fn units_per_credit(terms: &Value) -> Result<u64> {
     }
 }
 
-// Reduce only the outgoing copy. Keep the latest parallel tool results together
-// and retain every tool call, argument, ID and user instruction.
+// Try ordinary trimming first. Only renew when the trimmed turn still
+// risks a short reply or the gateway would reject the history.
 pub(super) fn fit_context(body: &mut Value, offer: &Value, cap: u64) -> Result<()> {
     let units = cap
         .checked_mul(units_per_credit(offer)?)
@@ -65,14 +65,46 @@ pub(super) fn fit_context(body: &mut Value, offer: &Value, cap: u64) -> Result<(
         .min(1024);
     let target = units.saturating_sub(4 * requested);
     let initial = input_bound(body)?;
+    let count = body["messages"]
+        .as_array()
+        .context("Expected coding messages")?
+        .len();
+    let floor = units.saturating_sub(4 * requested.min(512));
+    if count > 128 || initial > floor.min(65536) {
+        let mut trimmed = body.clone();
+        if count <= 128 {
+            trim_history(&mut trimmed, initial, target)?;
+            if input_bound(&trimmed)? <= floor.min(65536) {
+                *body = trimmed;
+                return Ok(());
+            }
+        }
+        // Rebuild from the original transcript, never from clipped tool text.
+        if super::renewal::renew(body) {
+            let renewed_bound = input_bound(body)?;
+            // Keep unrelated large tool results from crowding out the handoff.
+            trim_history(body, renewed_bound, target)?;
+            if input_bound(body)? < input_bound(&trimmed)? {
+                return Ok(());
+            }
+        }
+        ensure!(
+            count <= 128,
+            "Too many coding messages. Start a fresh session. No payment submitted"
+        );
+        *body = trimmed;
+        return Ok(());
+    }
+    trim_history(body, initial, target)
+}
+
+fn trim_history(body: &mut Value, initial: u64, target: u64) -> Result<()> {
     let messages = body["messages"]
         .as_array_mut()
         .context("Expected coding messages")?;
-    ensure!(
-        messages.len() <= 128,
-        "Too many coding messages. Start a fresh session. No payment submitted"
-    );
-    super::inspections::summarize(messages, initial, target.min(65536));
+    if !messages.iter().any(super::renewal::is_handoff) {
+        super::inspections::summarize(messages, initial, target.min(65536));
+    }
     let mut bound = input_bound(body)?;
     let messages = body["messages"]
         .as_array_mut()
@@ -85,7 +117,7 @@ pub(super) fn fit_context(body: &mut Value, offer: &Value, cap: u64) -> Result<(
         if bound <= target && bound <= 65536 {
             break;
         }
-        if message["role"] != "tool" {
+        if message["role"] != "tool" || super::renewal::is_handoff(message) {
             continue;
         }
         let Some(text) = message["content"].as_str() else {

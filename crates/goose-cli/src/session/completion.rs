@@ -242,6 +242,7 @@ impl GooseCompleter {
             "/extension".to_string(),
             "/builtin".to_string(),
             "/mode".to_string(),
+            "/balance".to_string(),
             "/model".to_string(),
             "/new".to_string(),
             "/rename".to_string(),
@@ -662,6 +663,9 @@ mod tests {
     fn test_complete_slash_commands() {
         let cache = create_test_cache();
         let completer = GooseCompleter::new(cache);
+
+        let (_, balances) = completer.complete_slash_commands("/bal").unwrap();
+        assert!(balances.iter().any(|pair| pair.replacement == "/balance "));
 
         // Test complete match
         let (pos, candidates) = completer.complete_slash_commands("/exit").unwrap();

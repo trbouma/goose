@@ -781,6 +781,13 @@ impl CliSession {
                 history.save(editor);
                 self.handle_prompt_command(opts).await?;
             }
+            InputResult::Balance => {
+                if self.using_clear402().await {
+                    Self::show_clear402_balance().await;
+                } else {
+                    output::render_text("Balance is available in Clear402 sessions.", None, true);
+                }
+            }
             InputResult::Compact => {
                 history.save(editor);
                 self.handle_compact().await?;
@@ -1367,6 +1374,24 @@ impl CliSession {
         Ok(())
     }
 
+    async fn using_clear402(&self) -> bool {
+        self.services
+            .session_manager
+            .get_session(&self.session_id, false)
+            .await
+            .and_then(|session| goose::agents::provider_manager::provider_name_for(&session))
+            .is_ok_and(|provider| provider == "clear402")
+    }
+
+    async fn show_clear402_balance() {
+        let status = tokio::task::spawn_blocking(goose::providers::clear402::balance_status).await;
+        let text = match &status {
+            Ok(Ok(line)) => line.as_str(),
+            _ => "Balance unavailable. Check goose clear402 balance in a terminal.",
+        };
+        output::render_text(text, None, true);
+    }
+
     async fn process_agent_response(
         &mut self,
         interactive: bool,
@@ -1405,6 +1430,8 @@ impl CliSession {
         let mut progress_bars = output::McpSpinners::new();
         let cancel_token_clone = cancel_token.clone();
         let mut markdown_buffer = streaming_buffer::MarkdownBuffer::new();
+        let show_balance =
+            interactive && !is_json_mode && !is_stream_json_mode && self.using_clear402().await;
         let mut prompted_credits_urls: HashSet<String> = HashSet::new();
         let mut has_prompted_elicitation = false;
         let mut thinking_header_shown = false;
@@ -1549,7 +1576,12 @@ impl CliSession {
                             output_limit.reset();
                             last_usage = Some(usage);
                         }
-                        Some(Ok(AgentEvent::MessageUsage { .. })) => {}
+                        Some(Ok(AgentEvent::MessageUsage { .. })) => {
+                            if show_balance {
+                                output::flush_markdown_buffer_current_theme(&mut markdown_buffer);
+                                Self::show_clear402_balance().await;
+                            }
+                        }
                         Some(Ok(AgentEvent::McpNotification((extension_id, notification)))) => {
                             handle_mcp_notification(
                                 &extension_id,

@@ -271,6 +271,22 @@ pub enum Action {
     Last,
 }
 
+pub(super) fn format_balance(b: &Balance) -> String {
+    let state = match b.stage {
+        Stage::Ready => "available",
+        Stage::Paying(_) => "reserved for payment",
+        Stage::Refreshing(_) => "reserved for change refresh",
+    };
+    let unit = if b.amount == 1 { "Credit" } else { "Credits" };
+    format!("{} Inference {unit} {state}", b.amount)
+}
+
+/// Only the amount and reservation state may leave the journal for the chat UI.
+pub fn balance_status() -> Result<String> {
+    let journal = Journal::open(false)?;
+    Ok(format_balance(&load(&journal)?))
+}
+
 pub async fn command(action: Action) -> Result<()> {
     use std::io::{IsTerminal, Read};
     if matches!(action, Action::Metered | Action::Qwen) {
@@ -299,12 +315,7 @@ pub async fn command(action: Action) -> Result<()> {
         }
         Action::Balance => {
             let b = load(&j)?;
-            let state = match b.stage {
-                Stage::Ready => "available",
-                Stage::Paying(_) => "reserved for payment",
-                Stage::Refreshing(_) => "reserved for change refresh",
-            };
-            println!("{} Inference Credits {state}", b.amount);
+            println!("{}", format_balance(&b));
             if b.last_source.is_some() {
                 println!("Goose adjusted earlier tool context for the last settled turn.");
             }

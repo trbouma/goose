@@ -10,7 +10,7 @@ mod payments_tests;
 mod protocol;
 mod renewal;
 
-pub use funded::{command, Action};
+pub use funded::{balance_status, command, Action};
 
 use super::api_client::TlsConfig;
 use super::base::{MessageStream, Provider, ProviderDef, ProviderDescriptor, ProviderMetadata};

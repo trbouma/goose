@@ -157,6 +157,10 @@ async fn clear402_two_turns_recover_payment_and_refresh() {
     assert_eq!(first["tools"][0]["function"]["name"], "read_score");
     assert!(buy(&j, &api, first.clone()).await.is_err());
     assert!(matches!(load(&j).unwrap().stage, Stage::Paying(_)));
+    assert_eq!(
+        funded::format_balance(&load(&j).unwrap()),
+        "2 Inference Credits reserved for payment"
+    );
     assert!(buy(&j, &api, first.clone()).await.is_err());
     drop(j);
     let j = open();
@@ -165,11 +169,19 @@ async fn clear402_two_turns_recover_payment_and_refresh() {
     assert!(matches!(saved.stage, Stage::Refreshing(_)));
     assert_eq!(saved.amount, 1);
     assert_eq!(saved.token, token(1, "change"));
+    assert_eq!(
+        funded::format_balance(&load(&j).unwrap()),
+        "1 Inference Credit reserved for change refresh"
+    );
     drop(j);
     let j = open();
     let result = settle(&j, &api, load(&j).unwrap()).await.unwrap();
     assert!(result.get("payment").is_none());
     assert_eq!(load(&j).unwrap().token, token(1, "fresh"));
+    assert_eq!(
+        funded::format_balance(&load(&j).unwrap()),
+        "1 Inference Credit available"
+    );
     assert!(buy(&j, &api, first).await.is_err());
     let assistant = openai::response_to_message(&result).unwrap();
     let messages = [
@@ -193,6 +205,10 @@ async fn clear402_two_turns_recover_payment_and_refresh() {
     let answer = buy(&j, &api, next).await.unwrap();
     assert_eq!(answer["choices"][0]["finish_reason"], "stop");
     assert_eq!(load(&j).unwrap().amount, 0);
+    assert_eq!(
+        funded::format_balance(&load(&j).unwrap()),
+        "0 Inference Credits available"
+    );
     assert!(buy(&j, &api, body()).await.is_err());
     let requests = server.received_requests().await.unwrap();
     for req in &requests {

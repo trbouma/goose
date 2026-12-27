@@ -310,6 +310,17 @@ Recovery uses the saved quote, cap, route and retry key even if the
 environment changes. Keep using this build for pending metered purchases.
 An older build cannot interpret metered recovery data.
 
+## Check your balance during a session
+
+Type `/balance` at the interactive Clear402 prompt to see how many
+Inference Credits are available or reserved. Goose reads the local
+journal without calling a model, spending credits or retrying a payment.
+
+After each visible model response, including a tool request, Goose
+shows the current balance. These lines stay in the terminal and out of
+the conversation, JSON output and model context. If the journal is busy
+or locked, try `/balance` again when the operation finishes.
+
 ## Recovery
 
 Run `goose clear402 balance` to see how much is available or reserved.

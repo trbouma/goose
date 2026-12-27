@@ -27,6 +27,7 @@ pub enum InputResult {
     Clear,
     New,
     Rename(String),
+    Balance,
     Compact,
     ToggleFullToolOutput,
     Edit(Option<String>),
@@ -196,7 +197,7 @@ pub fn get_input(
     }
 
     // Handle non-slash commands first
-    if !input.starts_with('/') {
+    if !input.starts_with('/') && input.split_whitespace().next() != Some("/balance") {
         let trimmed = input.trim();
         if trimmed.is_empty()
             || trimmed.eq_ignore_ascii_case("exit")
@@ -334,6 +335,11 @@ fn handle_slash_command(input: &str) -> Option<InputResult> {
                 Some(InputResult::Rename(name.to_string()))
             }
         }
+        "/balance" => Some(InputResult::Balance),
+        s if s.split_whitespace().next() == Some("/balance") => {
+            println!("Usage: /balance");
+            Some(InputResult::Retry)
+        }
         s if s == CMD_COMPACT => Some(InputResult::Compact),
         // Match "/skills" exactly or "/skills " with args - avoids matching e.g. "/skillsextra"
         s if s == CMD_SKILLS || s.starts_with(&format!("{CMD_SKILLS} ")) => {
@@ -442,6 +448,7 @@ fn help_text() -> String {
 /mode <name> - Set the goose mode to use ({modes})
 /model [name] - Show the current model, or switch models for this session while keeping the same provider
 /model --provider <name> [model] - Switch to a different provider (optionally specifying a model)
+/balance - Show local Clear402 Inference Credits without spending.
 /compact - Compact the current conversation to reduce context length while preserving key information.
 {additional_builtin_help}/status - Show session status: session ID, model, provider, mode, and token usage.
 /edit [text] - Open your prompt editor to compose a message. Optionally pre-fill with text.
@@ -505,6 +512,19 @@ fn print_editor_help() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clear402_balance_is_local() {
+        assert!(matches!(
+            handle_slash_command(" /balance "),
+            Some(InputResult::Balance)
+        ));
+        assert!(matches!(
+            handle_slash_command("/balance extra"),
+            Some(InputResult::Retry)
+        ));
+        assert!(handle_slash_command("/balances").is_none());
+    }
 
     #[test]
     fn test_handle_slash_command() {

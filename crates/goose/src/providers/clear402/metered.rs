@@ -58,17 +58,36 @@ fn rates(terms: &Value) -> Result<Rates> {
     Ok(Rates { input, output })
 }
 
+fn output_limit(offer: &Value) -> Result<u64> {
+    let limit = offer["output_limit"]
+        .as_u64()
+        .context("Missing coding output limit")?;
+    ensure!(
+        matches!(limit, 1024 | 4096)
+            && offer["coding"]
+                .get("max_tokens")
+                .is_none_or(|n| n.as_u64() == Some(limit)),
+        "Unexpected metered coding output limit"
+    );
+    Ok(limit)
+}
+
+fn requested_output(body: &Value, offer: &Value) -> Result<u64> {
+    let limit = output_limit(offer)?;
+    Ok(body
+        .get("max_tokens")
+        .or_else(|| body.get("max_completion_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(limit)
+        .min(limit))
+}
+
 // Try ordinary trimming first. Only renew when the trimmed turn still
 // risks a short reply or the gateway would reject the history.
 pub(super) fn fit_context(body: &mut Value, offer: &Value, cap: u64) -> Result<()> {
     let rate = rates(offer)?;
     let units = cap.checked_mul(MILLION).context("Invalid metered limit")?;
-    let requested = body
-        .get("max_tokens")
-        .or_else(|| body.get("max_completion_tokens"))
-        .and_then(Value::as_u64)
-        .unwrap_or(1024)
-        .min(1024);
+    let requested = requested_output(body, offer)?;
     let target = units.saturating_sub(rate.output * requested) / rate.input;
     let initial = input_bound(body)?;
     let count = body["messages"]
@@ -161,6 +180,7 @@ pub(super) fn output_budget(offer: &Value, cap: u64, bound: u64) -> Result<u64> 
 
 pub(super) fn validate_offer(o: &Value) -> Result<()> {
     rates(o)?;
+    output_limit(o)?;
     let coding = &o["coding"];
     ensure!(
         o["route_id"] == ROUTE
@@ -171,7 +191,6 @@ pub(super) fn validate_offer(o: &Value) -> Result<()> {
             && o["denominator"] == 1000000
             && o["rounding"] == "ceil_total"
             && o["prompt_overhead"] == 256
-            && o["output_limit"] == 1024
             && coding["version"] == 1
             && coding["tools"] == true
             && coding["stream"] == false
@@ -225,12 +244,7 @@ pub(super) fn purchase(
             && signature.bytes().all(|b| b.is_ascii_hexdigit()),
         "Invalid or expired metered quote"
     );
-    let requested = body
-        .get("max_tokens")
-        .or_else(|| body.get("max_completion_tokens"))
-        .and_then(Value::as_u64)
-        .unwrap_or(1024);
-    let limit = requested.min(1024).min(output_budget(offer, cap, bound)?);
+    let limit = requested_output(&body, offer)?.min(output_budget(offer, cap, bound)?);
     let mut expected = offer.clone();
     expected["input_bound"] = json!(bound);
     expected["max_tokens"] = json!(limit);

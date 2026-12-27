@@ -478,6 +478,8 @@ fn priced_reply(req: &Request, overcharge: bool, prices: Option<(u64, u64)>) -> 
         rates["max_tender"] = json!(tender);
         if parity {
             rates["max_charge_limit"] = json!(10000);
+            rates["output_limit"] = json!(4096);
+            rates["coding"]["max_tokens"] = json!(4096);
         }
         rates.as_object_mut().unwrap().remove("rate_version");
         rates["rate_version"] = json!(hash(&metered::wire(&json!([rates]))));
@@ -507,7 +509,9 @@ fn priced_reply(req: &Request, overcharge: bool, prices: Option<(u64, u64)>) -> 
             t["input_bound"] = json!(bound);
             t["max_charge"] = json!(cap);
             t["request_digest"] = json!(hash(&metered::wire(&json!([data]))));
-            t["max_tokens"] = json!(1024.min(if parity {cap - bound} else {(cap * (if experiment {10}else{1000}) - bound) / 4}));
+            let requested = data.get("max_tokens").or_else(|| data.get("max_completion_tokens")).and_then(Value::as_u64).unwrap_or(8192);
+            let available = if parity {(cap-bound).min(4096)} else {((cap * (if experiment {10}else{1000}) - bound) / 4).min(1024)};
+            t["max_tokens"] = json!(requested.min(available));
             if !req.headers.contains_key("X-Cashu") {
                 let expiry = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -680,10 +684,13 @@ async fn clear402_metered_guards_and_cancel() {
 async fn clear402_public_metered_challenge() {
     let p = Gateway::new()
         .unwrap()
-        .metered_preflight(deepseek(), 100000, 4000)
+        .metered_preflight(deepseek(), 100000, 10000)
         .await
         .unwrap();
-    assert_eq!(p.metering.unwrap()["prompt_overhead"], 256);
+    let terms = p.metering.unwrap();
+    assert_eq!(terms["prompt_overhead"], 256);
+    assert_eq!(terms["max_tokens"], 4096);
+    assert_eq!(terms["max_charge"], 10000);
 }
 
 #[tokio::test]
@@ -1367,6 +1374,20 @@ async fn clear402_one_credit_per_input_and_output_token() {
         .await;
     api.probe_metered(deepseek()).await.unwrap();
     let offer = api.metered_offer().await.unwrap();
+    let full = api
+        .metered_preflight(deepseek(), 100000, 10000)
+        .await
+        .unwrap();
+    assert_eq!(full.metering.unwrap()["max_tokens"], 4096);
+    for name in ["max_tokens", "max_completion_tokens"] {
+        let mut short = deepseek();
+        short[name] = json!(600);
+        let p = api.metered_preflight(short, 100000, 10000).await.unwrap();
+        assert_eq!(p.metering.unwrap()["max_tokens"], 600);
+    }
+    let mut bad = offer.clone();
+    bad["coding"]["max_tokens"] = json!(8192);
+    assert!(metered::validate_offer(&bad).is_err());
     assert_eq!(metered::output_budget(&offer, 1563, 1065).unwrap(), 498);
     let mut b = deepseek();
     b["messages"][0]["content"] = json!("x".repeat(1000));

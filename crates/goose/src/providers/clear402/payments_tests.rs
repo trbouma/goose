@@ -463,10 +463,17 @@ fn metered_reply(req: &Request, overcharge: bool) -> ResponseTemplate {
 }
 
 fn coding_reply(req: &Request, overcharge: bool, experiment: bool) -> ResponseTemplate {
+    priced_reply(req, overcharge, experiment.then_some((100000, 400000)))
+}
+
+fn priced_reply(req: &Request, overcharge: bool, prices: Option<(u64, u64)>) -> ResponseTemplate {
+    let experiment = prices.is_some();
+    let parity = prices == Some((1000000, 1000000));
+    let change = if parity { 9105 } else { 9894 };
     let mut rates = offer();
-    if experiment {
-        rates["input_per_million"] = json!(100000);
-        rates["output_per_million"] = json!(400000);
+    if let Some((input, output)) = prices {
+        rates["input_per_million"] = json!(input);
+        rates["output_per_million"] = json!(output);
         rates["max_tender"] = json!(10000);
         rates.as_object_mut().unwrap().remove("rate_version");
         rates["rate_version"] = json!(hash(&metered::wire(&json!([rates]))));
@@ -496,7 +503,7 @@ fn coding_reply(req: &Request, overcharge: bool, experiment: bool) -> ResponseTe
             t["input_bound"] = json!(bound);
             t["max_charge"] = json!(cap);
             t["request_digest"] = json!(hash(&metered::wire(&json!([data]))));
-            t["max_tokens"] = json!(1024.min((cap * (if experiment {10}else{1000}) - bound) / 4));
+            t["max_tokens"] = json!(1024.min(if parity {cap - bound} else {(cap * (if experiment {10}else{1000}) - bound) / 4}));
             if !req.headers.contains_key("X-Cashu") {
                 let expiry = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -537,7 +544,7 @@ fn coding_reply(req: &Request, overcharge: bool, experiment: bool) -> ResponseTe
             }
             if experiment{
                 r["usage"]=json!({"prompt_tokens":842,"completion_tokens":53,"total_tokens":895});
-                r["payment"]=json!({"mint":MINT,"unit":UNIT,"keyset":KEYSET,"received":10000,"charged":106,"change":9894,"change_token":bundle(9894,"change")});
+                r["payment"]=json!({"mint":MINT,"unit":UNIT,"keyset":KEYSET,"received":10000,"charged":10000-change,"change":change,"change_token":bundle(change,"change")});
             }
             if overcharge {
                 r["payment"]["charged"] = json!(3);
@@ -547,7 +554,7 @@ fn coding_reply(req: &Request, overcharge: bool, experiment: bool) -> ResponseTe
             ok.set_body_json(r)
         }
         "/info" if experiment=>ok.set_body_json(json!({"funding_credits":[{"mint":MINT,"unit":UNIT,"keyset_id":KEYSET,"recovery_seconds":86400,"refresh":REFRESH,"fee":0,"max_amount":1000,"max_refresh_amount":10000}]})),
-        REFRESH if experiment=>ok.set_body_json(json!({"mint":MINT,"unit":UNIT,"keyset_id":KEYSET,"amount":9894,"token":bundle(9894,"fresh")})),
+        REFRESH if experiment=>ok.set_body_json(json!({"mint":MINT,"unit":UNIT,"keyset_id":KEYSET,"amount":change,"token":bundle(change,"fresh")})),
         REFRESH => ok.set_body_json(
             json!({"mint":MINT,"unit":UNIT,"keyset_id":KEYSET,"amount":2,"token":token(2,"fresh")}),
         ),
@@ -1341,4 +1348,29 @@ async fn clear402_renewal_keeps_unrelated_history_trimmed_and_refuses_tiny_budge
         .unwrap()
         .iter()
         .all(|r| !r.headers.contains_key("X-Cashu")));
+}
+
+#[tokio::test]
+async fn clear402_one_credit_per_input_and_output_token() {
+    let dir = tempdir().unwrap();
+    let j = Journal::at(dir.path(), |_| Ok([7; 32])).unwrap();
+    deposit(&j, bundle(10000, "start"), 10000).unwrap();
+    let server = MockServer::start().await;
+    let api = Gateway::mock(server.uri());
+    Mock::given(any())
+        .respond_with(|req: &Request| priced_reply(req, false, Some((1000000, 1000000))))
+        .mount(&server)
+        .await;
+    api.probe_metered(deepseek()).await.unwrap();
+    let offer = api.metered_offer().await.unwrap();
+    assert_eq!(metered::output_budget(&offer, 1563, 1065).unwrap(), 498);
+    let mut b = deepseek();
+    b["messages"][0]["content"] = json!("x".repeat(1000));
+    assert!(buy_with_cap(&j, &api, b.clone(), Some(1000)).await.is_err());
+    assert!(matches!(load(&j).unwrap().stage, Stage::Ready));
+    let result = buy_with_cap(&j, &api, b, Some(4000)).await.unwrap();
+    assert_eq!(result["charged"], 895);
+    let balance = load(&j).unwrap();
+    assert_eq!(balance.amount, 9105);
+    assert_eq!(balance.token, bundle(9105, "fresh"));
 }

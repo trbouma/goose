@@ -142,8 +142,22 @@ impl Gateway {
         Ok(offer.clone())
     }
 
-    pub async fn metered_preflight(
+    // Unpaid configuration check only. The probe must cover the prompt overhead.
+    pub async fn probe_metered(&self, body: Value) -> Result<()> {
+        let offer = self.metered_offer().await?;
+        let amount = offer["max_tender"].as_u64().unwrap_or_default().min(1000);
+        self.quote_metered(offer, body, amount, amount).await?;
+        Ok(())
+    }
+
+    pub async fn metered_preflight(&self, body: Value, amount: u64, cap: u64) -> Result<Purchase> {
+        self.quote_metered(self.metered_offer().await?, body, amount, cap)
+            .await
+    }
+
+    async fn quote_metered(
         &self,
+        offer: Value,
         mut body: Value,
         amount: u64,
         cap: u64,
@@ -155,7 +169,6 @@ impl Gateway {
             _ => anyhow::bail!("Set GOOSE_CLEAR402_CONTEXT_POLICY to standard or credit-aware. No payment submitted"),
         };
         let cap = cap.min(amount);
-        let offer = self.metered_offer().await?;
         ensure!(
             offer["max_tender"].as_u64().is_some_and(|v| v >= amount),
             "Metered allowance too large"

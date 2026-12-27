@@ -38,38 +38,44 @@ pub(super) fn wire(value: &Value) -> String {
     out
 }
 
-// Only accept the two pilot rate sheets. Recovery reads the saved rate,
-// independent of the current offer and process environment.
-fn units_per_credit(terms: &Value) -> Result<u64> {
-    match (
-        terms["input_per_million"].as_u64(),
-        terms["output_per_million"].as_u64(),
-    ) {
-        (Some(1_000), Some(4_000)) => Ok(1_000),
-        (Some(100_000), Some(400_000)) => Ok(10),
-        _ => anyhow::bail!("Unexpected metered coding rates"),
-    }
+// Keep previous pilot rates valid for saved purchases.
+const MILLION: u64 = 1_000_000;
+struct Rates {
+    input: u64,
+    output: u64,
+}
+
+fn rates(terms: &Value) -> Result<Rates> {
+    let input = terms["input_per_million"].as_u64().unwrap_or_default();
+    let output = terms["output_per_million"].as_u64().unwrap_or_default();
+    ensure!(
+        matches!(
+            (input, output),
+            (1_000, 4_000) | (100_000, 400_000) | (MILLION, MILLION)
+        ),
+        "Unexpected metered coding rates"
+    );
+    Ok(Rates { input, output })
 }
 
 // Try ordinary trimming first. Only renew when the trimmed turn still
 // risks a short reply or the gateway would reject the history.
 pub(super) fn fit_context(body: &mut Value, offer: &Value, cap: u64) -> Result<()> {
-    let units = cap
-        .checked_mul(units_per_credit(offer)?)
-        .context("Invalid metered limit")?;
+    let rate = rates(offer)?;
+    let units = cap.checked_mul(MILLION).context("Invalid metered limit")?;
     let requested = body
         .get("max_tokens")
         .or_else(|| body.get("max_completion_tokens"))
         .and_then(Value::as_u64)
         .unwrap_or(1024)
         .min(1024);
-    let target = units.saturating_sub(4 * requested);
+    let target = units.saturating_sub(rate.output * requested) / rate.input;
     let initial = input_bound(body)?;
     let count = body["messages"]
         .as_array()
         .context("Expected coding messages")?
         .len();
-    let floor = units.saturating_sub(4 * requested.min(512));
+    let floor = units.saturating_sub(rate.output * requested.min(512)) / rate.input;
     if count > 128 || initial > floor.min(65536) {
         let mut trimmed = body.clone();
         if count <= 128 {
@@ -140,11 +146,12 @@ fn trim_history(body: &mut Value, initial: u64, target: u64) -> Result<()> {
 }
 
 pub(super) fn output_budget(offer: &Value, cap: u64, bound: u64) -> Result<u64> {
+    let rate = rates(offer)?;
     let available = cap
-        .checked_mul(units_per_credit(offer)?)
-        .and_then(|units| units.checked_sub(bound))
+        .checked_mul(MILLION)
+        .and_then(|units| units.checked_sub(bound.checked_mul(rate.input)?))
         .unwrap_or(0)
-        / 4;
+        / rate.output;
     ensure!(
         available > 0,
         "Context exceeds the {cap}-credit ceiling. Reduce tools or history. No payment submitted"
@@ -153,7 +160,7 @@ pub(super) fn output_budget(offer: &Value, cap: u64, bound: u64) -> Result<u64> 
 }
 
 pub(super) fn validate_offer(o: &Value) -> Result<()> {
-    units_per_credit(o)?;
+    rates(o)?;
     let coding = &o["coding"];
     ensure!(
         o["route_id"] == ROUTE
@@ -270,10 +277,15 @@ pub(super) fn verify(p: &Purchase, t: &Value, token: &str, r: &Value) -> Result<
             && i <= t["input_bound"].as_u64().unwrap_or(0)
             && o > 0
             && o <= t["max_tokens"].as_u64().unwrap_or(0)
-            && usage["total_tokens"] == i + o,
+            && usage["total_tokens"] == i.checked_add(o).context("Invalid token total")?,
         "Invalid metered usage"
     );
-    let charge = (i + 4 * o).div_ceil(units_per_credit(t)?);
+    let rate = rates(t)?;
+    let total = i
+        .checked_mul(rate.input)
+        .and_then(|n| n.checked_add(o.checked_mul(rate.output)?))
+        .context("Invalid metered charge")?;
+    let charge = total.div_ceil(MILLION);
     ensure!(
         charge <= t["max_charge"].as_u64().unwrap_or(0),
         "Charge exceeds metered ceiling"

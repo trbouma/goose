@@ -104,13 +104,19 @@ It requests an unpaid quote capped at the smaller of your per-turn limit
 and remaining allowance. The gateway sees the conversation and available
 tool definitions during quoting. Keep secrets out of the workspace.
 
-Goose accepts two rate sheets for this model. Always inspect the offer
+Goose accepts three rate pairs for this model. Always inspect the offer
 before choosing a spending limit.
 
 | Pilot | Input per million | Output per million | Example turn ceiling |
 | --- | ---: | ---: | ---: |
 | Original | 1,000 | 4,000 | 5 |
 | 100× | 100,000 | 400,000 | 1,000 |
+| One credit per token | 1,000,000 | 1,000,000 | 4,000 |
+
+At one credit per token, a 4,000-credit ceiling leaves 2,720 serialized
+input bytes after allowing 256 for overhead and 1,024 for output. Include
+tools and history when sizing the ceiling. The setup check only requests
+an unpaid quote. It never raises your spending limit.
 
 For the larger experiment, verify that the metered offer accepts a tender
 of 10,000 and the gateway supports refreshing that much change. The full
@@ -221,9 +227,10 @@ shortened turn to prevent accidental repeat purchases.
 ### Settlement
 
 For settlement, Goose checks the saved terms and token counts, then
-rounds up `(input + 4 × output) / divisor` once per response. The divisor
-is 1,000 at the original rate and 10 at 100×. At 100×, 842 input and
-53 output tokens cost 106 credits. Run `goose clear402 balance`
+rounds up `(input × input_rate + output × output_rate) / 1,000,000` once
+per response. At 100×, 842 input and 53 output tokens cost 106 credits.
+At one credit per token, the same usage costs 895 and returns 9,105
+from a 10,000-credit allowance. Run `goose clear402 balance`
 to see the last metered charge, token counts and remaining credits.
 Nonzero change is refreshed through the same funding gateway as Mistral.
 

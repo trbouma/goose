@@ -467,19 +467,28 @@ fn coding_reply(req: &Request, overcharge: bool, experiment: bool) -> ResponseTe
 }
 
 fn priced_reply(req: &Request, overcharge: bool, prices: Option<(u64, u64)>) -> ResponseTemplate {
+    priced_reply_with_limit(req, overcharge, prices, 4096)
+}
+
+fn priced_reply_with_limit(
+    req: &Request,
+    overcharge: bool,
+    prices: Option<(u64, u64)>,
+    output: u64,
+) -> ResponseTemplate {
     let experiment = prices.is_some();
     let parity = prices == Some((1000000, 1000000));
     let tender = if parity { 100000 } else { 10000 };
     let change = if parity { 99105 } else { 9894 };
     let mut rates = offer();
-    if let Some((input, output)) = prices {
+    if let Some((input, output_rate)) = prices {
         rates["input_per_million"] = json!(input);
-        rates["output_per_million"] = json!(output);
+        rates["output_per_million"] = json!(output_rate);
         rates["max_tender"] = json!(tender);
         if parity {
             rates["max_charge_limit"] = json!(10000);
-            rates["output_limit"] = json!(4096);
-            rates["coding"]["max_tokens"] = json!(4096);
+            rates["output_limit"] = json!(output);
+            rates["coding"]["max_tokens"] = json!(output);
         }
         rates.as_object_mut().unwrap().remove("rate_version");
         rates["rate_version"] = json!(hash(&metered::wire(&json!([rates]))));
@@ -510,8 +519,8 @@ fn priced_reply(req: &Request, overcharge: bool, prices: Option<(u64, u64)>) -> 
             if pass {t["metering_mode"]=json!("pass-through");} else {t["input_bound"] = json!(bound);}
             t["max_charge"] = json!(cap);
             t["request_digest"] = json!(hash(&metered::wire(&json!([data]))));
-            let requested = data.get("max_tokens").or_else(|| data.get("max_completion_tokens")).and_then(Value::as_u64).unwrap_or(8192);
-            let available = if pass {4096} else if parity {(cap-bound).min(4096)} else {((cap * (if experiment {10}else{1000}) - bound) / 4).min(1024)};
+            let requested = data.get("max_tokens").or_else(|| data.get("max_completion_tokens")).and_then(Value::as_u64).unwrap_or(output);
+            let available = if pass {output} else if parity {(cap-bound).min(output)} else {((cap * (if experiment {10}else{1000}) - bound) / 4).min(1024)};
             t["max_tokens"] = json!(requested.min(available));
             if !req.headers.contains_key("X-Cashu") {
                 let expiry = std::time::SystemTime::now()
@@ -690,7 +699,13 @@ async fn clear402_public_metered_challenge() {
         .unwrap();
     let terms = p.metering.unwrap();
     assert_eq!(terms["prompt_overhead"], 256);
-    assert_eq!(terms["max_tokens"], 4096);
+    if terms["metering_mode"] == metered::PASS_THROUGH {
+        assert_eq!(terms["max_tokens"], terms["output_limit"]);
+    } else {
+        assert!(
+            terms["max_tokens"].as_u64().unwrap() + terms["input_bound"].as_u64().unwrap() <= 10000
+        );
+    }
     assert_eq!(terms["max_charge"], 10000);
 }
 
@@ -1425,7 +1440,9 @@ async fn clear402_pass_through_preserves_large_context_and_replays_saved_mode() 
         .mount(&server)
         .await;
     Mock::given(any())
-        .respond_with(|r: &Request| priced_reply(r, false, Some((1000000, 1000000))))
+        .respond_with(|r: &Request| {
+            priced_reply_with_limit(r, false, Some((1000000, 1000000)), 16384)
+        })
         .mount(&server)
         .await;
     let mut b = deepseek();
@@ -1443,10 +1460,10 @@ async fn clear402_pass_through_preserves_large_context_and_replays_saved_mode() 
     let t = p.metering.as_ref().unwrap();
     assert_eq!(metered::payload(&p.body).unwrap(), b);
     assert!(t.get("input_bound").is_none());
-    assert_eq!(t["max_tokens"], 4096);
+    assert_eq!(t["max_tokens"], 16384);
     let token = bundle(100000, "start");
     let mut r = json!({"id":metered::completion_id(&p,&token).unwrap(),"metering":t,"model":metered::MODEL,
-        "usage":{"prompt_tokens":9800,"completion_tokens":2000,"total_tokens":11800}});
+        "usage":{"prompt_tokens":9800,"completion_tokens":16384,"total_tokens":9800+16384}});
     assert_eq!(metered::verify(&p, t, &token, &r).unwrap(), 10000);
     r["usage"]["total_tokens"] = json!(10000);
     assert!(metered::verify(&p, t, &token, &r).is_err());
@@ -1463,5 +1480,40 @@ async fn clear402_pass_through_preserves_large_context_and_replays_saved_mode() 
     for call in calls {
         assert_eq!(call.headers[metered::MODE_HEADER], "pass-through");
         assert_eq!(call.body_json::<Value>().unwrap(), p.body);
+    }
+}
+
+#[tokio::test]
+async fn clear402_long_coding_limits_preserve_ceiling_and_request_overrides() {
+    for limit in [8192u64, 16384] {
+        let server = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(move |r: &Request| {
+                priced_reply_with_limit(r, false, Some((1000000, 1000000)), limit)
+            })
+            .mount(&server)
+            .await;
+        let mut api = Gateway::mock(server.uri());
+        let b = deepseek();
+        let bound = metered::input_bound(&b).unwrap();
+        let p = api
+            .metered_preflight(b.clone(), 100000, 10000)
+            .await
+            .unwrap();
+        assert_eq!(p.metering.unwrap()["max_tokens"], limit.min(10000 - bound));
+        api.context_policy = Some("pass-through".into());
+        let p = api
+            .metered_preflight(b.clone(), 100000, 10000)
+            .await
+            .unwrap();
+        let t = p.metering.unwrap();
+        assert_eq!(t["max_tokens"], limit);
+        assert_eq!(t["max_charge"], 10000);
+        for field in ["max_tokens", "max_completion_tokens"] {
+            let mut short = b.clone();
+            short[field] = json!(512);
+            let p = api.metered_preflight(short, 100000, 10000).await.unwrap();
+            assert_eq!(p.metering.unwrap()["max_tokens"], 512);
+        }
     }
 }

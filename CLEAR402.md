@@ -115,8 +115,8 @@ before choosing a spending limit.
 
 At one credit per token, a 10,000-credit ceiling leaves 5,648 serialized
 input bytes after allowing 256 for overhead and 4,096 for output.
-Longer inputs reduce the reply budget. Goose also accepts the earlier
-1,024-token offer and honors smaller explicit requests. Include
+Longer inputs reduce the reply budget. Goose accepts output limits of
+1,024, 4,096, 8,192 and 16,384 tokens. Include
 tools and history when sizing the ceiling. The setup check only requests
 an unpaid quote. It never raises your spending limit.
 
@@ -157,7 +157,9 @@ One assignment can require many calls. The entire token remains reserved
 during a purchase. The mode is saved with the quote for recovery even
 if a new session uses another policy.
 
-The output limit remains at most 4,096 tokens. Tool, message and payload
+The DeepSeek coding offer can allow up to 16,384 output tokens. Goose
+honors smaller requested limits. The 10,000-credit per-call ceiling still
+holds even if actual usage exceeds it. Tool, message and payload
 limits still apply. The usual byte-based budgeting examples below apply
 to standard and credit-aware policies.
 
@@ -189,7 +191,7 @@ Switching modes never rewrites a pending payment. Use
 Before each new metered DeepSeek quote, Goose uses the smaller of the
 remaining balance and `GOOSE_CLEAR402_MAX_CHARGE`. It budgets one input
 token per byte of compact request JSON plus 256 tokens, and tries to leave
-room for the requested reply (up to the advertised 1,024 or 4,096 output tokens). At 100× rates,
+room for the requested reply (subject to the advertised limit and remaining budget). At 100× rates,
 1,864 remaining credits allow 18,640 weighted units. Reserving 4,096 units
 for 1,024 output tokens leaves 14,288 bytes for the request after overhead.
 This is a conservative estimate. Settlement uses actual reported usage.

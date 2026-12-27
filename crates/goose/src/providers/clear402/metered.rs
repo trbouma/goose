@@ -65,7 +65,7 @@ fn output_limit(offer: &Value) -> Result<u64> {
         .as_u64()
         .context("Missing coding output limit")?;
     ensure!(
-        matches!(limit, 1024 | 4096)
+        matches!(limit, 1024 | 4096 | 8192 | 16384)
             && offer["coding"]
                 .get("max_tokens")
                 .is_none_or(|n| n.as_u64() == Some(limit)),

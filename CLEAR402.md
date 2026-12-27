@@ -124,7 +124,30 @@ terminal before funding. Use the same path for the session, balance and
 recovery commands, and keep the directory until the allowance is spent.
 This separates local files while retaining the system keyring.
 
-### Automatic context management
+### Choosing a context policy
+
+**Standard is the default.** Leave `GOOSE_CLEAR402_CONTEXT_POLICY` unset
+or set it to `standard`. Goose keeps its normal conversation management.
+The Clear402 provider passes the resulting messages and tools through
+without rewriting older results, adding inspection summaries or creating
+handoffs. The quote may allow a shorter reply. If the request cannot fit,
+Goose stops before payment. Try a shorter session or fewer tools.
+
+To opt into the previous behavior, run this before starting Goose in
+the same terminal, keeping your existing spending limit and profile.
+
+```sh
+export GOOSE_CLEAR402_CONTEXT_POLICY=credit-aware
+```
+
+Run `unset GOOSE_CLEAR402_CONTEXT_POLICY` before the next session to
+restore standard mode. An unknown value blocks new metered quotes.
+The setting applies only to new Clear402 metered DeepSeek requests.
+Both modes verify the quote, enforce the same limits and save change.
+Switching modes never rewrites a pending payment. Use
+`goose clear402 balance` to check charges and remaining credits.
+
+### Credit-aware context management
 
 Before each new metered DeepSeek quote, Goose uses the smaller of the
 remaining balance and `GOOSE_CLEAR402_MAX_CHARGE`. It budgets one input
@@ -156,7 +179,7 @@ boundaries. The note is omitted if it cannot fit. The usual trimming
 pass can still shorten other older results over 640 bytes to roughly
 256 bytes at each end. The newest tool result group stays intact.
 
-### Automatic context renewal
+### Automatic context renewal (credit-aware only)
 
 On a new metered DeepSeek turn, Goose tries ordinary trimming first. If
 the estimate still leaves fewer than 512 output tokens (or the smaller

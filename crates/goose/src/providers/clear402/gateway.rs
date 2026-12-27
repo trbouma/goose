@@ -11,6 +11,7 @@ const CANCEL: &str = "/v1/payments/cancel?route=inference-mistral";
 pub(super) struct Gateway {
     origin: String,
     client: Client,
+    pub(super) context_policy: Option<std::ffi::OsString>,
 }
 
 fn private(value: &str) -> Result<HeaderValue> {
@@ -90,6 +91,7 @@ impl Gateway {
     pub fn new() -> Result<Self> {
         Ok(Self {
             origin: "https://compute.safebox.dev".into(),
+            context_policy: std::env::var_os("GOOSE_CLEAR402_CONTEXT_POLICY"),
             client: Client::builder()
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
@@ -102,6 +104,7 @@ impl Gateway {
     pub fn mock(origin: String) -> Self {
         Self {
             origin,
+            context_policy: None,
             ..Self::new().unwrap()
         }
     }
@@ -145,13 +148,28 @@ impl Gateway {
         amount: u64,
         cap: u64,
     ) -> Result<Purchase> {
+        let credit_aware = match self.context_policy.as_deref() {
+            None => false,
+            Some(v) if v == "standard" => false,
+            Some(v) if v == "credit-aware" => true,
+            _ => anyhow::bail!("Set GOOSE_CLEAR402_CONTEXT_POLICY to standard or credit-aware. No payment submitted"),
+        };
         let cap = cap.min(amount);
         let offer = self.metered_offer().await?;
         ensure!(
             offer["max_tender"].as_u64().is_some_and(|v| v >= amount),
             "Metered allowance too large"
         );
-        metered::fit_context(&mut body, &offer, cap)?;
+        if credit_aware {
+            metered::fit_context(&mut body, &offer, cap)?;
+        } else {
+            ensure!(
+                body["messages"]
+                    .as_array()
+                    .is_some_and(|messages| messages.len() <= 128),
+                "Too many coding messages. Start a fresh session. No payment submitted"
+            );
+        }
         let bound = metered::input_bound(&body)?;
         metered::output_budget(&offer, cap, bound)?;
         if amount > 1 {

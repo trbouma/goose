@@ -840,6 +840,64 @@ fn history(size: usize) -> Value {
     body
 }
 
+fn credit_aware_gateway(server: &MockServer) -> Gateway {
+    let mut api = Gateway::mock(server.uri());
+    api.context_policy = Some("credit-aware".into());
+    api
+}
+
+#[tokio::test]
+async fn clear402_standard_preserves_history_even_when_reply_is_shorter() {
+    let server = MockServer::start().await;
+    Mock::given(any())
+        .respond_with(|req: &Request| coding_reply(req, false, true))
+        .mount(&server)
+        .await;
+    let mut api = Gateway::mock(server.uri());
+    let original = history(5000);
+    let cap = metered::input_bound(&original).unwrap().div_ceil(10) + 200;
+    for policy in [None, Some("standard".into())] {
+        api.context_policy = policy;
+        let p = api
+            .metered_preflight(original.clone(), 5441, cap)
+            .await
+            .unwrap();
+        assert_eq!(metered::payload(&p.body).unwrap(), original);
+        assert!(p.metering.unwrap()["max_tokens"].as_u64().unwrap() < 1024);
+    }
+}
+
+#[tokio::test]
+async fn clear402_standard_refuses_oversize_without_reserving_or_rewriting() {
+    let server = MockServer::start().await;
+    Mock::given(any())
+        .respond_with(|req: &Request| coding_reply(req, false, true))
+        .mount(&server)
+        .await;
+    let mut api = Gateway::mock(server.uri());
+    let dir = tempdir().unwrap();
+    let j = Journal::at(dir.path(), |_| Ok([1; 32])).unwrap();
+    deposit(&j, bundle(1791, "start"), 1791).unwrap();
+    let err = buy_with_cap(&j, &api, history(5000), Some(2000))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("1791-credit ceiling"));
+    api.context_policy = Some("typo".into());
+    let err = buy_with_cap(&j, &api, deepseek(), Some(2000))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("GOOSE_CLEAR402_CONTEXT_POLICY"));
+    let balance = load(&j).unwrap();
+    assert_eq!(balance.amount, 1791);
+    assert!(matches!(balance.stage, Stage::Ready));
+    assert!(server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .all(|r| r.method.as_str() == "GET"));
+}
+
 #[tokio::test]
 async fn clear402_metered_context_tracks_remaining_credit_and_preserves_recent_results() {
     let server = MockServer::start().await;
@@ -847,7 +905,7 @@ async fn clear402_metered_context_tracks_remaining_credit_and_preserves_recent_r
         .respond_with(|req: &Request| coding_reply(req, false, true))
         .mount(&server)
         .await;
-    let api = Gateway::mock(server.uri());
+    let api = credit_aware_gateway(&server);
     let original = history(5000);
     let full = api
         .metered_preflight(original.clone(), 5441, 3000)
@@ -910,7 +968,7 @@ async fn verify_saved_turn(original: Value, cap: u64) {
     let j = open();
     deposit(&j, bundle(10000, "start"), 10000).unwrap();
     let server = MockServer::start().await;
-    let api = Gateway::mock(server.uri());
+    let api = credit_aware_gateway(&server);
     Mock::given(wiremock::matchers::header_exists("X-Cashu"))
         .respond_with(ResponseTemplate::new(503))
         .up_to_n_times(1)
@@ -931,6 +989,8 @@ async fn verify_saved_turn(original: Value, cap: u64) {
     compact.as_object_mut().unwrap().remove("max_charge");
     assert_ne!(compact, original);
     drop(j);
+    // Recovery must replay the saved credit-aware request even in standard mode.
+    let api = Gateway::mock(server.uri());
     let j = open();
     settle(&j, &api, load(&j).unwrap()).await.unwrap();
     assert_eq!(load(&j).unwrap().amount, 9894);
@@ -995,7 +1055,7 @@ async fn clear402_repeated_inspections_fit_the_memory_match_budget() {
         .respond_with(|req: &Request| coding_reply(req, false, true))
         .mount(&server)
         .await;
-    let api = Gateway::mock(server.uri());
+    let api = credit_aware_gateway(&server);
     let original = repeated_reads();
     assert!(metered::input_bound(&original).unwrap() > 20000);
     let p = api
@@ -1142,7 +1202,7 @@ async fn clear402_renewal_restores_room_for_rating_assignment() {
         .respond_with(|req: &Request| coding_reply(req, false, true))
         .mount(&server)
         .await;
-    let api = Gateway::mock(server.uri());
+    let api = credit_aware_gateway(&server);
     let original = rating_history();
     let p = api
         .metered_preflight(original.clone(), 1791, 2000)
@@ -1244,7 +1304,7 @@ async fn clear402_renewal_keeps_unrelated_history_trimmed_and_refuses_tiny_budge
         .respond_with(|req: &Request| coding_reply(req, false, true))
         .mount(&server)
         .await;
-    let api = Gateway::mock(server.uri());
+    let api = credit_aware_gateway(&server);
     let mut body = rating_history();
     add_step(
         &mut body,

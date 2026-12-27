@@ -38,10 +38,21 @@ async fn receive(request: RequestBuilder) -> Result<Value> {
     if response.status() != 200 {
         // Never display arbitrary gateway messages, which may echo bearer material.
         let status = response.status().as_u16();
-        let failure = response
-            .headers()
-            .get("X-Clear402-Failure")
-            .and_then(|h| h.to_str().ok());
+        let legacy;
+        let failure = if let Some(header) = response.headers().get("X-Clear402-Failure") {
+            header.to_str().ok()
+        } else if matches!(status, 409 | 502 | 504) {
+            // Older metered gateways report the code only in the OpenAI error body.
+            legacy = tokio::time::timeout(Duration::from_secs(2), bounded_json(response, 8192))
+                .await
+                .ok()
+                .and_then(Result::ok);
+            legacy
+                .as_ref()
+                .and_then(|body| body["error"]["code"].as_str())
+        } else {
+            None
+        };
         let reason = match (status, failure) {
             (504, Some("coding_timeout")) => "Clear402 timed out waiting for coding inference",
             (504, Some("coding_proxy_timeout")) => "The reverse proxy timed out waiting for Clear402",
@@ -59,11 +70,15 @@ async fn receive(request: RequestBuilder) -> Result<Value> {
     read_json(response).await
 }
 
-async fn read_json(mut response: reqwest::Response) -> Result<Value> {
+async fn read_json(response: reqwest::Response) -> Result<Value> {
+    bounded_json(response, super::MAX_BYTES).await
+}
+
+async fn bounded_json(mut response: reqwest::Response, limit: usize) -> Result<Value> {
     let mut data = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(transport_error)? {
         ensure!(
-            data.len() + chunk.len() <= super::MAX_BYTES,
+            data.len() + chunk.len() <= limit,
             "Oversized Clear402 response"
         );
         data.extend_from_slice(&chunk);

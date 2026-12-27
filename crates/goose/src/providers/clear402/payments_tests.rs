@@ -675,6 +675,71 @@ async fn clear402_public_metered_challenge() {
 }
 
 #[tokio::test]
+async fn clear402_metered_failures_keep_the_original_payment_reserved() {
+    for (status, code, header, reason) in [
+        (502, "coding_output_limit", None, "reached its output limit"),
+        (502, "provider_unavailable", None, "temporarily unavailable"),
+        (
+            504,
+            "coding_timeout",
+            None,
+            "timed out waiting for coding inference",
+        ),
+        (
+            502,
+            "coding_invalid_response",
+            None,
+            "invalid coding response",
+        ),
+        (
+            502,
+            "private_diagnostics",
+            None,
+            "without a confirmed cause",
+        ),
+        (502, "coding_timeout", None, "without a confirmed cause"),
+        (
+            502,
+            "coding_output_limit",
+            Some("provider_unavailable"),
+            "temporarily unavailable",
+        ),
+    ] {
+        let dir = tempdir().unwrap();
+        let j = Journal::at(dir.path(), |_| Ok([9; 32])).unwrap();
+        let server = MockServer::start().await;
+        let api = Gateway::mock(server.uri());
+        let original = token(4, "original");
+        let mut response = ResponseTemplate::new(status).set_body_json(json!({
+            "error": {"code": code, "message": original}
+        }));
+        if let Some(value) = header {
+            response = response.insert_header("X-Clear402-Failure", value);
+        }
+        Mock::given(wiremock::matchers::header_exists("X-Cashu"))
+            .respond_with(response)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(any())
+            .respond_with(metered_server)
+            .mount(&server)
+            .await;
+        deposit(&j, original.clone(), 4).unwrap();
+        let error = buy_with_cap(&j, &api, deepseek(), Some(3))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(reason) && error.contains("reserved"));
+        assert!(!error.contains("private") && !error.contains(&original));
+        let saved = load(&j).unwrap();
+        assert!(matches!(saved.stage, Stage::Paying(_)));
+        assert_eq!(saved.token, original);
+        assert_eq!(saved.amount, 4);
+    }
+}
+
+#[tokio::test]
 async fn clear402_metered_overcharge_stays_reserved() {
     let dir = tempdir().unwrap();
     let j = Journal::at(dir.path(), |_| Ok([9; 32])).unwrap();

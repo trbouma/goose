@@ -165,6 +165,20 @@ to standard and credit-aware policies.
 
 ### Choosing a context policy
 
+### Extended DeepSeek history
+
+Goose checks the signed coding offer before submitting payment. An extended
+offer allows 262,144 compact JSON characters and a 384 KiB request body.
+Older gateways keep the original 65,536-character and 96 KiB limits.
+In pass-through mode Goose also carries an encrypted continuation on the
+first tool call of a reply when available. Keep that metadata with the
+tool call. It is excluded from tool arguments and the `clear402 last`
+display. A retry uses the saved body even if the session policy changes.
+
+A failed coding turn may report the effective output limit, provider input
+and output counts and finish reason. Counts are diagnostic. A reservation
+still requires recovery or verified cancellation.
+
 **Standard is the default.** Leave `GOOSE_CLEAR402_CONTEXT_POLICY` unset
 or set it to `standard`. Goose keeps its normal conversation management.
 The Clear402 provider passes the resulting messages and tools through

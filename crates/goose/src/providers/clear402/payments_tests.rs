@@ -489,6 +489,11 @@ fn priced_reply_with_limit(
             rates["max_charge_limit"] = json!(10000);
             rates["output_limit"] = json!(output);
             rates["coding"]["max_tokens"] = json!(output);
+            if output == 16384 {
+                rates["coding"]["max_chars"] = json!(262144);
+                rates["coding"]["max_bytes"] = json!(393216);
+                rates["coding"]["sealed_tool_context"] = json!(true);
+            }
         }
         rates.as_object_mut().unwrap().remove("rate_version");
         rates["rate_version"] = json!(hash(&metered::wire(&json!([rates]))));
@@ -748,6 +753,11 @@ async fn clear402_metered_failures_keep_the_original_payment_reserved() {
         let mut response = ResponseTemplate::new(status).set_body_json(json!({
             "error": {"code": code, "message": original}
         }));
+        response = response
+            .insert_header("X-Clear402-Coding-Limit", "16384")
+            .insert_header("X-Clear402-Coding-Output", "16383")
+            .insert_header("X-Clear402-Coding-Input", "private")
+            .insert_header("X-Clear402-Coding-Finish", "length");
         if let Some(value) = header {
             response = response.insert_header("X-Clear402-Failure", value);
         }
@@ -766,6 +776,9 @@ async fn clear402_metered_failures_keep_the_original_payment_reserved() {
             .unwrap_err()
             .to_string();
         assert!(error.contains(reason) && error.contains("reserved"));
+        if status == 502 {
+            assert!(error.contains("Limit 16384, Output 16383, finish length"));
+        }
         assert!(!error.contains("private") && !error.contains(&original));
         let saved = load(&j).unwrap();
         assert!(matches!(saved.stage, Stage::Paying(_)));
@@ -1458,6 +1471,7 @@ async fn clear402_pass_through_preserves_large_context_and_replays_saved_mode() 
         panic!("missing reservation")
     };
     let t = p.metering.as_ref().unwrap();
+    b["clear402_context"] = json!(true);
     assert_eq!(metered::payload(&p.body).unwrap(), b);
     assert!(t.get("input_bound").is_none());
     assert_eq!(t["max_tokens"], 16384);
@@ -1508,6 +1522,7 @@ async fn clear402_long_coding_limits_preserve_ceiling_and_request_overrides() {
             .unwrap();
         let t = p.metering.unwrap();
         assert_eq!(t["max_tokens"], limit);
+        assert_eq!(p.body.get("clear402_context").is_some(), limit == 16384);
         assert_eq!(t["max_charge"], 10000);
         for field in ["max_tokens", "max_completion_tokens"] {
             let mut short = b.clone();
@@ -1516,4 +1531,59 @@ async fn clear402_long_coding_limits_preserve_ceiling_and_request_overrides() {
             assert_eq!(p.metering.unwrap()["max_tokens"], 512);
         }
     }
+}
+
+#[test]
+fn clear402_sealed_tool_context_round_trips_without_entering_arguments() {
+    let response = json!({"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","clear402_continuation":"sealed-data","function":{"name":"read_score","arguments":"{}"}}]}}]});
+    let assistant = openai::response_to_message(&response).unwrap();
+    let messages = [
+        Message::user().with_text("Fix scoring"),
+        assistant,
+        Message::user().with_tool_response(
+            "call_1",
+            Ok(CallToolResult::success(vec![ContentBlock::text(
+                "score++;",
+            )])),
+        ),
+    ];
+    for model in [metered::MODEL, MODEL] {
+        let next = conversation(
+            &ModelConfig::new(model),
+            "Inspect the game.",
+            &messages,
+            &[tool()],
+        )
+        .unwrap();
+        let call = &next["messages"][2]["tool_calls"][0];
+        assert_eq!(
+            call["clear402_continuation"].as_str(),
+            (model == metered::MODEL).then_some("sealed-data")
+        );
+        assert!(!call["function"].to_string().contains("sealed-data"));
+    }
+}
+
+#[tokio::test]
+async fn clear402_extended_history_requires_advertised_bounds() {
+    let server = MockServer::start().await;
+    let mut api = Gateway::mock(server.uri());
+    api.context_policy = Some("pass-through".into());
+    let mut b = deepseek();
+    b["messages"][1]["content"] = json!("a".repeat(130000));
+    Mock::given(any())
+        .respond_with(|r: &Request| {
+            priced_reply_with_limit(r, false, Some((1000000, 1000000)), 16384)
+        })
+        .mount(&server)
+        .await;
+    let p = api
+        .metered_preflight(b.clone(), 100000, 10000)
+        .await
+        .unwrap();
+    assert_eq!(p.body["clear402_context"], true);
+    assert_eq!(p.body["max_charge"], 10000);
+    b["messages"][1]["content"] = json!("a".repeat(262144));
+    assert!(api.metered_preflight(b, 100000, 10000).await.is_err());
+    assert_eq!(metered::context_limits(&offer()), (65536, 96 * 1024));
 }

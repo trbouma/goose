@@ -39,6 +39,26 @@ async fn receive(request: RequestBuilder) -> Result<Value> {
     if response.status() != 200 {
         // Never display arbitrary gateway messages, which may echo bearer material.
         let status = response.status().as_u16();
+        // Only render bounded counters and known finish reasons. Never echo provider text.
+        let mut details = Vec::new();
+        for field in ["Limit", "Input", "Output"] {
+            if let Some(n) = response
+                .headers()
+                .get(format!("X-Clear402-Coding-{field}"))
+                .and_then(|h| h.to_str().ok())
+                .and_then(|v| v.parse::<u32>().ok())
+                .filter(|v| *v <= 1048576)
+            {
+                details.push(format!("{field} {n}"));
+            }
+        }
+        if let Some(finish @ ("length" | "stop" | "tool_calls" | "content_filter")) = response
+            .headers()
+            .get("X-Clear402-Coding-Finish")
+            .and_then(|h| h.to_str().ok())
+        {
+            details.push(format!("finish {finish}"));
+        }
         let legacy;
         let failure = if let Some(header) = response.headers().get("X-Clear402-Failure") {
             header.to_str().ok()
@@ -66,6 +86,12 @@ async fn receive(request: RequestBuilder) -> Result<Value> {
             (502, _) => "The gateway failed without a confirmed cause",
             _ => "Request failed",
         };
+        if !details.is_empty() && matches!(status, 502 | 504) {
+            anyhow::bail!(
+                "Clear402 HTTP {status}. {reason}. Coding tokens ({})",
+                details.join(", ")
+            );
+        }
         anyhow::bail!("Clear402 HTTP {status}. {reason}");
     }
     read_json(response).await
@@ -169,6 +195,14 @@ impl Gateway {
             Some(v) if v == metered::PASS_THROUGH => (false,true),
             _ => anyhow::bail!("Set GOOSE_CLEAR402_CONTEXT_POLICY to standard, credit-aware or pass-through. No payment submitted"),
         };
+        let (max_chars, max_bytes) = metered::context_limits(&offer);
+        if pass && offer["coding"]["sealed_tool_context"] == true && max_chars > 65536 {
+            body["clear402_context"] = json!(true);
+        } else if let Some(messages) = body["messages"].as_array_mut() {
+            for message in messages {
+                metered::strip_context(message);
+            }
+        }
         let cap = cap.min(amount);
         ensure!(
             offer["max_tender"].as_u64().is_some_and(|v| v >= amount),
@@ -203,7 +237,7 @@ impl Gateway {
         body["max_charge"] = json!(cap);
         let encoded = body.to_string();
         ensure!(
-            encoded.len() < 96 * 1024 && encoded.chars().count() <= 65536,
+            encoded.len() < max_bytes && encoded.chars().count() <= max_chars,
             "Metered coding context too large"
         );
         let mut quote = coding_request(self.client.post(format!(

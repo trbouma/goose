@@ -56,6 +56,11 @@ pub(super) fn conversation(
         }
     }
     if model.model_name != metered::MODEL {
+        if let Some(turns) = body["messages"].as_array_mut() {
+            for turn in turns {
+                metered::strip_context(turn);
+            }
+        }
         let encoded = body.to_string();
         ensure!(
             encoded.chars().count() <= 65536 && encoded.len() < 96 * 1024,
@@ -323,7 +328,8 @@ pub async fn command(action: Action) -> Result<()> {
         Action::Last => {
             let b = load(&j)?;
             ensure!(matches!(b.stage, Stage::Ready), "Recovery required");
-            let (_, answer) = b.last.context("No saved answer")?;
+            let (_, mut answer) = b.last.context("No saved answer")?;
+            metered::strip_context(&mut answer["choices"][0]["message"]);
             println!(
                 "{}",
                 serde_json::to_string_pretty(&answer["choices"][0]["message"])?

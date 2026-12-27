@@ -84,9 +84,30 @@ fn requested_output(body: &Value, offer: &Value) -> Result<u64> {
         .min(limit))
 }
 
+pub(super) fn context_limits(offer: &Value) -> (usize, usize) {
+    let caps = &offer["coding"];
+    if caps["sealed_tool_context"] == true
+        && caps["max_chars"] == 262144
+        && caps["max_bytes"] == 393216
+    {
+        (262144, 384 * 1024)
+    } else {
+        (65536, 96 * 1024)
+    }
+}
+
+pub(super) fn strip_context(message: &mut Value) {
+    if let Some(calls) = message.get_mut("tool_calls").and_then(Value::as_array_mut) {
+        for call in calls.iter_mut().filter_map(Value::as_object_mut) {
+            call.remove("clear402_continuation");
+        }
+    }
+}
+
 // Try ordinary trimming first. Only renew when the trimmed turn still
 // risks a short reply or the gateway would reject the history.
 pub(super) fn fit_context(body: &mut Value, offer: &Value, cap: u64) -> Result<()> {
+    let max_chars = context_limits(offer).0 as u64;
     let rate = rates(offer)?;
     let units = cap.checked_mul(MILLION).context("Invalid metered limit")?;
     let requested = requested_output(body, offer)?;
@@ -97,11 +118,11 @@ pub(super) fn fit_context(body: &mut Value, offer: &Value, cap: u64) -> Result<(
         .context("Expected coding messages")?
         .len();
     let floor = units.saturating_sub(rate.output * requested.min(512)) / rate.input;
-    if count > 128 || initial > floor.min(65536) {
+    if count > 128 || initial > floor.min(max_chars) {
         let mut trimmed = body.clone();
         if count <= 128 {
-            trim_history(&mut trimmed, initial, target)?;
-            if input_bound(&trimmed)? <= floor.min(65536) {
+            trim_history(&mut trimmed, initial, target, max_chars)?;
+            if input_bound(&trimmed)? <= floor.min(max_chars) {
                 *body = trimmed;
                 return Ok(());
             }
@@ -110,7 +131,7 @@ pub(super) fn fit_context(body: &mut Value, offer: &Value, cap: u64) -> Result<(
         if super::renewal::renew(body) {
             let renewed_bound = input_bound(body)?;
             // Keep unrelated large tool results from crowding out the handoff.
-            trim_history(body, renewed_bound, target)?;
+            trim_history(body, renewed_bound, target, max_chars)?;
             if input_bound(body)? < input_bound(&trimmed)? {
                 return Ok(());
             }
@@ -122,15 +143,15 @@ pub(super) fn fit_context(body: &mut Value, offer: &Value, cap: u64) -> Result<(
         *body = trimmed;
         return Ok(());
     }
-    trim_history(body, initial, target)
+    trim_history(body, initial, target, max_chars)
 }
 
-fn trim_history(body: &mut Value, initial: u64, target: u64) -> Result<()> {
+fn trim_history(body: &mut Value, initial: u64, target: u64, max_chars: u64) -> Result<()> {
     let messages = body["messages"]
         .as_array_mut()
         .context("Expected coding messages")?;
     if !messages.iter().any(super::renewal::is_handoff) {
-        super::inspections::summarize(messages, initial, target.min(65536));
+        super::inspections::summarize(messages, initial, target.min(max_chars));
     }
     let mut bound = input_bound(body)?;
     let messages = body["messages"]
@@ -141,7 +162,7 @@ fn trim_history(body: &mut Value, initial: u64, target: u64) -> Result<()> {
         .rposition(|m| m["role"] != "tool")
         .map_or(0, |i| i + 1);
     for message in &mut messages[..keep_from] {
-        if bound <= target && bound <= 65536 {
+        if bound <= target && bound <= max_chars {
             break;
         }
         if message["role"] != "tool" || super::renewal::is_handoff(message) {

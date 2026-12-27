@@ -164,7 +164,7 @@ pub(super) async fn check_offer(model: &str) -> Result<()> {
         &[],
     )?;
     let api = gateway::Gateway::new()?;
-    if model == metered::MODEL {
+    if matches!(model, metered::MODEL | metered::QWEN) {
         api.probe_metered(body).await?;
     } else {
         api.preflight(body, 1).await?;

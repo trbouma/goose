@@ -476,6 +476,20 @@ fn priced_reply_with_limit(
     prices: Option<(u64, u64)>,
     output: u64,
 ) -> ResponseTemplate {
+    mock_metered(req, overcharge, prices, output, false)
+}
+fn mock_metered(
+    req: &Request,
+    overcharge: bool,
+    prices: Option<(u64, u64)>,
+    output: u64,
+    qwen: bool,
+) -> ResponseTemplate {
+    let query = if qwen {
+        "route=metered-openrouter-qwen3-coder"
+    } else {
+        "route=metered-numes-deepseek-1017-coding"
+    };
     let experiment = prices.is_some();
     let parity = prices == Some((1000000, 1000000));
     let tender = if parity { 100000 } else { 10000 };
@@ -495,6 +509,12 @@ fn priced_reply_with_limit(
                 rates["coding"]["sealed_tool_context"] = json!(true);
             }
         }
+        if qwen {
+            rates["route_id"] = json!(metered::QWEN_ROUTE);
+            rates["provider"] = json!("openrouter");
+            rates["model"] = json!(metered::QWEN);
+            rates["coding"]["sealed_tool_context"] = json!(false);
+        }
         rates.as_object_mut().unwrap().remove("rate_version");
         rates["rate_version"] = json!(hash(&metered::wire(&json!([rates]))));
     }
@@ -502,12 +522,12 @@ fn priced_reply_with_limit(
     match req.url.path() {
         "/v1/models" => {
             assert_eq!(req.url.query(), Some("operation=metered-coding"));
-            ok.set_body_json(json!({"data":[rates]}))
+            if qwen {ok.set_body_json(json!({"data":[offer(),rates]}))}else{ok.set_body_json(json!({"data":[rates]}))}
         }
         "/v1/chat/completions" => {
             assert_eq!(
                 req.url.query(),
-                Some("route=metered-numes-deepseek-1017-coding")
+                Some(query)
             );
             assert!(!req.headers.contains_key("X-Clear402-Change"));
             let mut data: Value = req.body_json().unwrap();
@@ -556,7 +576,7 @@ fn priced_reply_with_limit(
             };
             let first = token_in == token(4, "original");
             let mut r = reply(&token(if first { 2 } else { 1 }, "start"));
-            r["model"] = json!(metered::MODEL);
+            r["model"] = p.body["model"].clone();
             r["settlement"] = json!("settled");
             r["id"] = json!(metered::completion_id(&p, token_in).unwrap());
             r["metering"] = t;
@@ -584,7 +604,7 @@ fn priced_reply_with_limit(
         "/v1/payments/cancel" => {
             assert_eq!(
                 req.url.query(),
-                Some("route=metered-numes-deepseek-1017-coding")
+                Some(query)
             );
             let binding = hash(&metered::wire(&json!([
                 "cancel-metered-v1",
@@ -1586,4 +1606,69 @@ async fn clear402_extended_history_requires_advertised_bounds() {
     b["messages"][1]["content"] = json!("a".repeat(262144));
     assert!(api.metered_preflight(b, 100000, 10000).await.is_err());
     assert_eq!(metered::context_limits(&offer()), (65536, 96 * 1024));
+}
+
+#[tokio::test]
+async fn clear402_qwen_selects_only_matching_offer_and_recovers_original_route() {
+    let server = MockServer::start().await;
+    let mut api = Gateway::mock(server.uri());
+    api.context_policy = Some("pass-through".into());
+    Mock::given(wiremock::matchers::header_exists("X-Cashu"))
+        .respond_with(ResponseTemplate::new(503))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(any())
+        .respond_with(|r: &Request| mock_metered(r, false, Some((1000000, 1000000)), 16384, true))
+        .mount(&server)
+        .await;
+    let mut b = conversation(
+        &ModelConfig::new(metered::QWEN),
+        "Inspect",
+        &[Message::user().with_text("Repair")],
+        &[tool()],
+    )
+    .unwrap();
+    api.probe_metered(b.clone()).await.unwrap();
+    let mut bad = api.offer_for(metered::QWEN_ROUTE).await.unwrap();
+    bad["output_per_million"] = json!(400000);
+    bad["input_per_million"] = json!(100000);
+    bad.as_object_mut().unwrap().remove("rate_version");
+    bad["rate_version"] = json!(hash(&metered::wire(&json!([bad]))));
+    assert!(metered::validate_offer(&bad).is_err());
+    let dir = tempdir().unwrap();
+    let j = Journal::at(dir.path(), |_| Ok([7; 32])).unwrap();
+    deposit(&j, bundle(100000, "start"), 100000).unwrap();
+    b["messages"][0]["content"] = json!("x".repeat(100000));
+    assert!(buy_with_cap(&j, &api, b, Some(10000)).await.is_err());
+    let Stage::Paying(mut p) = load(&j).unwrap().stage else {
+        panic!("Missing reservation")
+    };
+    assert!(p.body.get("clear402_context").is_none());
+    assert_eq!(
+        p.metering.as_ref().unwrap()["route_id"],
+        metered::QWEN_ROUTE
+    );
+    p.body["model"] = json!(metered::MODEL);
+    assert!(metered::saved_path(&p, false).is_err());
+    assert!(metered::saved_path(&p, true).is_err());
+    api.context_policy = None;
+    let r = settle(&j, &api, load(&j).unwrap()).await.unwrap();
+    assert_eq!(r["charged"], 895);
+    assert_eq!(load(&j).unwrap().amount, 99105);
+    let calls = server.received_requests().await.unwrap();
+    let paid: Vec<_> = calls
+        .iter()
+        .filter(|r| r.headers.contains_key("X-Cashu"))
+        .collect();
+    assert_eq!(paid.len(), 2);
+    assert_eq!(paid[0].body, paid[1].body);
+    for r in paid {
+        assert_eq!(r.url.query(), Some("route=metered-openrouter-qwen3-coder"));
+        assert_eq!(r.headers[metered::MODE_HEADER], "pass-through");
+    }
+    let mut next = deepseek();
+    next["model"] = json!(metered::QWEN);
+    let p = api.metered_preflight(next, 99105, 10000).await.unwrap();
+    api.cancel(&p, &load(&j).unwrap().token).await.unwrap();
 }

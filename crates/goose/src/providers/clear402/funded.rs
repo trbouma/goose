@@ -25,8 +25,11 @@ pub(super) fn conversation(
     tools: &[Tool],
 ) -> Result<Value> {
     ensure!(
-        matches!(model.model_name.as_str(), MODEL | metered::MODEL),
-        "Choose Clear402 Mistral Small or metered DeepSeek 1017"
+        matches!(
+            model.model_name.as_str(),
+            MODEL | metered::MODEL | metered::QWEN
+        ),
+        "Choose Clear402 Mistral Small, metered DeepSeek 1017 or Qwen3 Coder"
     );
     let mut config = model.clone();
     config.request_params = None;
@@ -55,7 +58,7 @@ pub(super) fn conversation(
             body["tools"] = json!([]);
         }
     }
-    if model.model_name != metered::MODEL {
+    if model.model_name == MODEL {
         if let Some(turns) = body["messages"].as_array_mut() {
             for turn in turns {
                 metered::strip_context(turn);
@@ -117,7 +120,7 @@ pub(super) async fn buy_with_cap(
         "This turn already settled. Inspect goose clear402 last before continuing"
     );
     proofs(&b.token, b.amount)?;
-    let purchase = if body["model"] == metered::MODEL {
+    let purchase = if metered::route(&body["model"]).is_ok() {
         let cap = cap
             .filter(|n| (1..=MAX_TURN_CHARGE).contains(n))
             .context("Set GOOSE_CLEAR402_MAX_CHARGE to 1–10,000 credits per metered turn")?;
@@ -262,6 +265,7 @@ pub enum Action {
     Fund(u64),
     Balance,
     Metered,
+    Qwen,
     Recover,
     Cancel,
     Last,
@@ -269,16 +273,19 @@ pub enum Action {
 
 pub async fn command(action: Action) -> Result<()> {
     use std::io::{IsTerminal, Read};
-    if matches!(action, Action::Metered) {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&Gateway::new()?.metered_offer().await?)?
-        );
+    if matches!(action, Action::Metered | Action::Qwen) {
+        let api = Gateway::new()?;
+        let offer = if matches!(action, Action::Qwen) {
+            api.offer_for(metered::QWEN_ROUTE).await?
+        } else {
+            api.metered_offer().await?
+        };
+        println!("{}", serde_json::to_string_pretty(&offer)?);
         return Ok(());
     }
     let j = Journal::open(matches!(action, Action::Fund(_)))?;
     match action {
-        Action::Metered => unreachable!(),
+        Action::Metered | Action::Qwen => unreachable!(),
         Action::Fund(amount) => {
             ensure!(
                 !std::io::stdin().is_terminal(),

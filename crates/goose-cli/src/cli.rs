@@ -833,6 +833,8 @@ enum RecipeCommand {
 enum Clear402Command {
     /// Inspect the DeepSeek metered coding offer without opening the journal
     Metered,
+    /// Inspect the OpenRouter Qwen3 Coder offer without opening the journal
+    Qwen,
     /// Load a single Inference Credit token from piped stdin
     Fund {
         #[arg(long,value_parser=clap::value_parser!(u64).range(1..=100_000))]
@@ -2892,6 +2894,7 @@ pub async fn cli() -> anyhow::Result<()> {
             command(match action {
                 Clear402Command::Fund { amount } => Action::Fund(amount),
                 Clear402Command::Metered => Action::Metered,
+                Clear402Command::Qwen => Action::Qwen,
                 Clear402Command::Balance => Action::Balance,
                 Clear402Command::Recover => Action::Recover,
                 Clear402Command::Cancel => Action::Cancel,

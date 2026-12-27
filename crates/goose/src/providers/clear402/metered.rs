@@ -10,6 +10,34 @@ pub(super) const MODE_HEADER: &str = "X-Clear402-Metering";
 pub(super) const PASS_THROUGH: &str = "pass-through";
 pub(super) const MODEL: &str = "numes-btc://deepseek/deepseek-v4.1-flash-1017";
 pub(super) const ROUTE: &str = "metered-numes-deepseek-1017-coding";
+pub(super) const QWEN: &str = "openrouter://qwen/qwen3-coder";
+pub(super) const QWEN_ROUTE: &str = "metered-openrouter-qwen3-coder";
+pub(super) const QWEN_CHAT: &str = "/v1/chat/completions?route=metered-openrouter-qwen3-coder";
+pub(super) const QWEN_CANCEL: &str = "/v1/payments/cancel?route=metered-openrouter-qwen3-coder";
+
+pub(super) fn route(model: &Value) -> Result<&'static str> {
+    match model.as_str() {
+        Some(MODEL) => Ok(ROUTE),
+        Some(QWEN) => Ok(QWEN_ROUTE),
+        _ => anyhow::bail!("Unsupported metered coding model"),
+    }
+}
+
+pub(super) fn saved_path(p: &Purchase, cancel: bool) -> Result<&'static str> {
+    let id = route(&p.body["model"])?;
+    let t = p.metering.as_ref().context("Missing metered terms")?;
+    ensure!(
+        t["route_id"] == id && t["model"] == p.body["model"],
+        "Mismatched saved coding route"
+    );
+    Ok(match (id == QWEN_ROUTE, cancel) {
+        (true, true) => QWEN_CANCEL,
+        (true, false) => QWEN_CHAT,
+        (false, true) => CANCEL,
+        (false, false) => CHAT,
+    })
+}
+
 pub(super) const CHAT: &str = "/v1/chat/completions?route=metered-numes-deepseek-1017-coding";
 pub(super) const CANCEL: &str = "/v1/payments/cancel?route=metered-numes-deepseek-1017-coding";
 
@@ -86,7 +114,7 @@ fn requested_output(body: &Value, offer: &Value) -> Result<u64> {
 
 pub(super) fn context_limits(offer: &Value) -> (usize, usize) {
     let caps = &offer["coding"];
-    if caps["sealed_tool_context"] == true
+    if (caps["sealed_tool_context"] == true || offer["model"] == QWEN)
         && caps["max_chars"] == 262144
         && caps["max_bytes"] == 393216
     {
@@ -206,9 +234,16 @@ pub(super) fn validate_offer(o: &Value) -> Result<()> {
     output_limit(o)?;
     let coding = &o["coding"];
     ensure!(
-        o["route_id"] == ROUTE
-            && o["model"] == MODEL
-            && o["provider"] == "numes-btc"
+        o["route_id"] == route(&o["model"])?
+            && ((o["model"] == MODEL && o["provider"] == "numes-btc")
+                || (o["model"] == QWEN
+                    && o["provider"] == "openrouter"
+                    && o["input_per_million"] == MILLION
+                    && o["output_per_million"] == MILLION
+                    && o["max_charge_limit"] == 10000
+                    && o["max_tender"] == 100000
+                    && o.get("response_model").is_none()
+                    && coding["sealed_tool_context"] != true))
             && asset(o, "keyset")
             && o["pricing"] == "metered-v1"
             && o["denominator"] == 1000000
@@ -233,7 +268,7 @@ pub(super) fn validate_offer(o: &Value) -> Result<()> {
 }
 pub(super) fn input_bound(body: &Value) -> Result<u64> {
     ensure!(
-        body["model"] == MODEL && body.get("max_charge").is_none(),
+        route(&body["model"]).is_ok() && body.get("max_charge").is_none(),
         "Invalid coding request"
     );
     Ok(body.to_string().len() as u64 + 256)
@@ -304,7 +339,11 @@ pub(super) fn completion_id(p: &Purchase, token: &str) -> Result<String> {
 }
 pub(super) fn verify(p: &Purchase, t: &Value, token: &str, r: &Value) -> Result<u64> {
     ensure!(
-        r["metering"] == *t && r["model"] == MODEL && r["id"] == completion_id(p, token)?,
+        r["metering"] == *t
+            && r["model"] == p.body["model"]
+            && t["model"] == r["model"]
+            && t["route_id"] == route(&r["model"])?
+            && r["id"] == completion_id(p, token)?,
         "Mismatched metered receipt"
     );
     let usage = &r["usage"];

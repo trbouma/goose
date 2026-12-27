@@ -155,30 +155,43 @@ impl Gateway {
     }
 
     pub async fn metered_offer(&self) -> Result<Value> {
+        self.offer_for(metered::ROUTE).await
+    }
+    pub async fn offer_for(&self, route: &str) -> Result<Value> {
         let catalog = receive(self.client.get(format!(
             "{}/v1/models?operation=metered-coding",
             self.origin
         )))
         .await?;
-        let offer = catalog["data"]
+        let mut offers = catalog["data"]
             .as_array()
-            .and_then(|v| v.iter().find(|o| o["route_id"] == metered::ROUTE))
-            .ok_or_else(|| anyhow!("Metered DeepSeek coding unavailable"))?;
+            .ok_or_else(|| anyhow!("Invalid coding catalog"))?
+            .iter()
+            .filter(|o| o["route_id"] == route);
+        let offer = offers
+            .next()
+            .ok_or_else(|| anyhow!("Metered coding unavailable for {route}"))?;
+        ensure!(offers.next().is_none(), "Ambiguous coding route");
         metered::validate_offer(offer)?;
         Ok(offer.clone())
     }
 
     // Unpaid configuration check only. The probe must cover the prompt overhead.
     pub async fn probe_metered(&self, body: Value) -> Result<()> {
-        let offer = self.metered_offer().await?;
+        let offer = self.offer_for(metered::route(&body["model"])?).await?;
         let amount = offer["max_tender"].as_u64().unwrap_or_default().min(1000);
         self.quote_metered(offer, body, amount, amount).await?;
         Ok(())
     }
 
     pub async fn metered_preflight(&self, body: Value, amount: u64, cap: u64) -> Result<Purchase> {
-        self.quote_metered(self.metered_offer().await?, body, amount, cap)
-            .await
+        self.quote_metered(
+            self.offer_for(metered::route(&body["model"])?).await?,
+            body,
+            amount,
+            cap,
+        )
+        .await
     }
 
     async fn quote_metered(
@@ -220,7 +233,7 @@ impl Gateway {
         }
         let bound = if pass {
             ensure!(
-                body["model"] == metered::MODEL
+                body["model"] == offer["model"]
                     && body.get("max_charge").is_none()
                     && (1..=MAX_TURN_CHARGE).contains(&cap),
                 "Invalid pass-through request"
@@ -243,7 +256,11 @@ impl Gateway {
         let mut quote = coding_request(self.client.post(format!(
             "{}{}",
             self.origin,
-            metered::CHAT
+            if body["model"] == metered::QWEN {
+                metered::QWEN_CHAT
+            } else {
+                metered::CHAT
+            }
         )));
         if pass {
             quote = quote.header(metered::MODE_HEADER, metered::PASS_THROUGH);
@@ -345,7 +362,7 @@ impl Gateway {
             .header("X-Cashu", private(token)?)
             .header("Idempotency-Key", private(&p.key)?);
         // Replay the saved purchase mode even if the process policy changed.
-        if path == metered::CHAT
+        if matches!(path, metered::CHAT | metered::QWEN_CHAT)
             && p.metering
                 .as_ref()
                 .is_some_and(|t| t["metering_mode"] == metered::PASS_THROUGH)
@@ -368,7 +385,7 @@ impl Gateway {
         receive(
             coding_request(self.payment(
                 if p.metering.is_some() {
-                    metered::CHAT
+                    metered::saved_path(p, false)?
                 } else {
                     CHAT
                 },
@@ -390,7 +407,7 @@ impl Gateway {
     }
     pub async fn cancel(&self, p: &Purchase, token: &str) -> Result<()> {
         let request = if p.metering.is_some() {
-            self.payment(metered::CANCEL, p, token)?
+            self.payment(metered::saved_path(p, true)?, p, token)?
         } else {
             self.payment(CANCEL, p, token)?.json(&json!({}))
         };

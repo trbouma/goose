@@ -79,6 +79,31 @@ The pilot accepts text and function tools. The gateway limits requests
 to 128 messages, 64 tools, 65,536 compact JSON characters and a 96 KiB
 body. Reduce enabled extensions or context if the unpaid check fails.
 
+## Metered Qwen3 Coder 480B
+
+Run `goose clear402 qwen` to check the gateway's Qwen offer without
+spending credits or opening the payment journal. When configured, run
+the following from a disposable project directory.
+
+```sh
+GOOSE_CLEAR402_DISCOVERY=1 GOOSE_CLEAR402_SPEND=1 \
+GOOSE_CLEAR402_MAX_CHARGE=10000 GOOSE_MAX_TOKENS=16384 \
+goose session --no-profile --with-builtin developer --provider clear402 \
+  --model openrouter://qwen/qwen3-coder
+```
+
+The gateway pays OpenRouter. Goose uses your existing Inference Credits
+and checks the one-credit input and output rates, including cached input.
+The 100,000-credit maximum tender is separate from the 10,000-credit
+per-call ceiling. Standard mode budgets the reply conservatively. Set
+`GOOSE_CLEAR402_CONTEXT_POLICY=pass-through` for this command only if
+the operator enables it. That permits a full 16,384-token reply under
+the same charge ceiling. Each model turn is a separate purchase.
+
+Recovery and verified cancellation use the original model's saved route
+even after switching sessions. Check `goose clear402 balance` first.
+The existing `goose clear402 metered` command still checks DeepSeek.
+
 ## Metered DeepSeek coding
 
 Run `goose clear402 metered` to inspect the live coding offer without opening

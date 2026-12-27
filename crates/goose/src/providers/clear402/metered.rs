@@ -38,7 +38,34 @@ pub(super) fn wire(value: &Value) -> String {
     out
 }
 
+// Only accept the two pilot rate sheets. Recovery reads the saved rate,
+// independent of the current offer and process environment.
+fn units_per_credit(terms: &Value) -> Result<u64> {
+    match (
+        terms["input_per_million"].as_u64(),
+        terms["output_per_million"].as_u64(),
+    ) {
+        (Some(1_000), Some(4_000)) => Ok(1_000),
+        (Some(100_000), Some(400_000)) => Ok(10),
+        _ => anyhow::bail!("Unexpected metered coding rates"),
+    }
+}
+
+pub(super) fn output_budget(offer: &Value, cap: u64, bound: u64) -> Result<u64> {
+    let available = cap
+        .checked_mul(units_per_credit(offer)?)
+        .and_then(|units| units.checked_sub(bound))
+        .unwrap_or(0)
+        / 4;
+    ensure!(
+        available > 0,
+        "Context exceeds the {cap}-credit ceiling. Reduce tools or history. No payment submitted"
+    );
+    Ok(available)
+}
+
 pub(super) fn validate_offer(o: &Value) -> Result<()> {
+    units_per_credit(o)?;
     let coding = &o["coding"];
     ensure!(
         o["route_id"] == ROUTE
@@ -47,8 +74,6 @@ pub(super) fn validate_offer(o: &Value) -> Result<()> {
             && asset(o, "keyset")
             && o["pricing"] == "metered-v1"
             && o["denominator"] == 1000000
-            && o["input_per_million"] == 1000
-            && o["output_per_million"] == 4000
             && o["rounding"] == "ceil_total"
             && o["prompt_overhead"] == 256
             && o["output_limit"] == 1024
@@ -110,7 +135,7 @@ pub(super) fn purchase(
         .or_else(|| body.get("max_completion_tokens"))
         .and_then(Value::as_u64)
         .unwrap_or(1024);
-    let limit = requested.min(1024).min((cap * 1000 - bound) / 4);
+    let limit = requested.min(1024).min(output_budget(offer, cap, bound)?);
     let mut expected = offer.clone();
     expected["input_bound"] = json!(bound);
     expected["max_tokens"] = json!(limit);
@@ -159,7 +184,7 @@ pub(super) fn verify(p: &Purchase, t: &Value, token: &str, r: &Value) -> Result<
             && usage["total_tokens"] == i + o,
         "Invalid metered usage"
     );
-    let charge = (i + 4 * o).div_ceil(1000);
+    let charge = (i + 4 * o).div_ceil(units_per_credit(t)?);
     ensure!(
         charge <= t["max_charge"].as_u64().unwrap_or(0),
         "Charge exceeds metered ceiling"

@@ -119,7 +119,7 @@ fn clear402_private_journal_and_funding_limits() {
     let t = token(2, "start");
     assert!(open(5).is_err());
     assert!(deposit(&j, t.clone(), 1).is_err());
-    assert!(deposit(&j, token(16, "invalid"), 16).is_err());
+    assert!(deposit(&j, token(16384, "invalid"), 16384).is_err());
     assert!(deposit(&j, "cashuBbad".into(), 2).is_err());
     deposit(&j, t.clone(), 2).unwrap();
     assert!(deposit(&j, t.clone(), 2).is_err());
@@ -459,11 +459,23 @@ fn metered_server(req: &Request) -> ResponseTemplate {
     metered_reply(req, false)
 }
 fn metered_reply(req: &Request, overcharge: bool) -> ResponseTemplate {
+    coding_reply(req, overcharge, false)
+}
+
+fn coding_reply(req: &Request, overcharge: bool, experiment: bool) -> ResponseTemplate {
+    let mut rates = offer();
+    if experiment {
+        rates["input_per_million"] = json!(100000);
+        rates["output_per_million"] = json!(400000);
+        rates["max_tender"] = json!(10000);
+        rates.as_object_mut().unwrap().remove("rate_version");
+        rates["rate_version"] = json!(hash(&metered::wire(&json!([rates]))));
+    }
     let ok = ResponseTemplate::new(200);
     match req.url.path() {
         "/v1/models" => {
             assert_eq!(req.url.query(), Some("operation=metered-coding"));
-            ok.set_body_json(json!({"data":[offer()]}))
+            ok.set_body_json(json!({"data":[rates]}))
         }
         "/v1/chat/completions" => {
             assert_eq!(
@@ -480,11 +492,11 @@ fn metered_reply(req: &Request, overcharge: bool) -> ResponseTemplate {
                 .as_u64()
                 .unwrap();
             let bound = metered::input_bound(&data).unwrap();
-            let mut t = offer();
+            let mut t = rates;
             t["input_bound"] = json!(bound);
             t["max_charge"] = json!(cap);
             t["request_digest"] = json!(hash(&metered::wire(&json!([data]))));
-            t["max_tokens"] = json!(1024.min((cap * 1000 - bound) / 4));
+            t["max_tokens"] = json!(1024.min((cap * (if experiment {10}else{1000}) - bound) / 4));
             if !req.headers.contains_key("X-Cashu") {
                 let expiry = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -522,6 +534,10 @@ fn metered_reply(req: &Request, overcharge: bool) -> ResponseTemplate {
             if first {
                 r["payment"]["change_token"] = json!(token(2, "new"))
             }
+            if experiment{
+                r["usage"]=json!({"prompt_tokens":842,"completion_tokens":53,"total_tokens":895});
+                r["payment"]=json!({"mint":MINT,"unit":UNIT,"keyset":KEYSET,"received":10000,"charged":106,"change":9894,"change_token":bundle(9894,"change")});
+            }
             if overcharge {
                 r["payment"]["charged"] = json!(3);
                 r["payment"]["change"] = json!(1);
@@ -529,6 +545,8 @@ fn metered_reply(req: &Request, overcharge: bool) -> ResponseTemplate {
             }
             ok.set_body_json(r)
         }
+        "/info" if experiment=>ok.set_body_json(json!({"funding_credits":[{"mint":MINT,"unit":UNIT,"keyset_id":KEYSET,"recovery_seconds":86400,"refresh":REFRESH,"fee":0,"max_amount":1000,"max_refresh_amount":10000}]})),
+        REFRESH if experiment=>ok.set_body_json(json!({"mint":MINT,"unit":UNIT,"keyset_id":KEYSET,"amount":9894,"token":bundle(9894,"fresh")})),
         REFRESH => ok.set_body_json(
             json!({"mint":MINT,"unit":UNIT,"keyset_id":KEYSET,"amount":2,"token":token(2,"fresh")}),
         ),
@@ -684,4 +702,61 @@ async fn clear402_metered_overcharge_stays_reserved() {
         .unwrap()
         .iter()
         .all(|req| req.url.path() != REFRESH));
+}
+
+fn bundle(amount: u64, label: &str) -> String {
+    let id: Vec<u8> = (0..KEYSET.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(KEYSET.get(i..i + 2).unwrap(), 16).unwrap())
+        .collect();
+    let notes: Vec<_> = (0..16)
+        .map(|i| 1u64 << i)
+        .filter(|n| n & amount != 0)
+        .map(|n| cbor!({"a"=>n,"s"=>format!("{label}-{n}"),"c"=>Cbor::Bytes(vec![2;33])}).unwrap())
+        .collect();
+    format!(
+        "cashuB{}",
+        encode(
+            cbor!({"m"=>MINT,"u"=>UNIT,"t"=>[{"i"=>Cbor::Bytes(id),"p"=>Cbor::Array(notes)}]})
+                .unwrap()
+        )
+    )
+}
+
+#[tokio::test]
+async fn clear402_large_allowance_and_metered_recovery() {
+    let dir = tempdir().unwrap();
+    let open = || Journal::at(dir.path(), |_| Ok([7; 32])).unwrap();
+    let j = open();
+    assert!(deposit(&j, bundle(10001, "over"), 10001).is_err());
+    deposit(&j, bundle(10000, "start"), 10000).unwrap();
+    let server = MockServer::start().await;
+    let api = Gateway::mock(server.uri());
+    Mock::given(wiremock::matchers::header_exists("X-Cashu"))
+        .respond_with(ResponseTemplate::new(503))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(any())
+        .respond_with(|req: &Request| coding_reply(req, false, true))
+        .mount(&server)
+        .await;
+    let mut b = deepseek();
+    b["messages"][0]["content"] = json!("x".repeat(2500));
+    assert!(buy_with_cap(&j, &api, b.clone(), Some(10001))
+        .await
+        .is_err());
+    assert!(buy_with_cap(&j, &api, b.clone(), Some(100)).await.is_err());
+    assert!(matches!(load(&j).unwrap().stage, Stage::Ready));
+    assert!(buy_with_cap(&j, &api, b, Some(1000)).await.is_err());
+    assert!(matches!(load(&j).unwrap().stage, Stage::Paying(_)));
+    drop(j);
+    let j = open();
+    let result = settle(&j, &api, load(&j).unwrap()).await.unwrap();
+    assert_eq!(result["charged"], 106);
+    let balance = load(&j).unwrap();
+    assert_eq!(balance.amount, 9894);
+    assert_eq!(balance.token, bundle(9894, "fresh"));
+    assert!(matches!(balance.stage, Stage::Ready));
+    assert!(api.preflight(body(), 9894).await.is_err());
 }

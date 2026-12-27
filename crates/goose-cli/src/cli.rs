@@ -835,7 +835,7 @@ enum Clear402Command {
     Metered,
     /// Load a single Inference Credit token from piped stdin
     Fund {
-        #[arg(long,value_parser=clap::value_parser!(u64).range(1..=10))]
+        #[arg(long,value_parser=clap::value_parser!(u64).range(1..=10_000))]
         amount: u64,
     },
     /// Inspect the local allowance without displaying tokens
@@ -3061,7 +3061,14 @@ mod tests {
         for cmd in ["balance", "last", "recover", "cancel", "metered"] {
             assert!(Cli::try_parse_from(["goose", "clear402", cmd]).is_ok());
         }
-        for (n, valid) in [("0", false), ("1", true), ("10", true), ("11", false)] {
+        for (n, valid) in [
+            ("0", false),
+            ("1", true),
+            ("10", true),
+            ("11", true),
+            ("10000", true),
+            ("10001", false),
+        ] {
             assert_eq!(
                 Cli::try_parse_from(["goose", "clear402", "fund", "--amount", n]).is_ok(),
                 valid

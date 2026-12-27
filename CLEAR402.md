@@ -34,7 +34,7 @@ authorize spending or establish tool support.
 ## Load a small allowance
 
 Use a build with the default system keyring enabled. Issue one ordinary
-cashuB token worth **1 to 10 Inference Credits** in OakGate. Choose only
+cashuB token worth **1 to 10,000 Inference Credits** in OakGate. Choose only
 the amount you are prepared to spend. This is one local balance shared
 across sessions in the same Goose profile. The full remaining token goes
 to Clear402 on each purchase. The token itself limits total spending,
@@ -88,7 +88,7 @@ your balance or buying inference. The same DeepSeek model may appear in
 between the two prices or falls back to Mistral.
 
 For a funded session, choose a maximum charge per model turn in whole
-credits from 1 to 10. The following example allows up to **5 credits per
+credits from 1 to 10,000. At the original rates the following example allows up to **5 credits per
 turn**. Each response, including a request for a tool, is a separate
 purchase. Multiple turns can consume the full balance.
 
@@ -104,15 +104,35 @@ It requests an unpaid quote capped at the smaller of your per-turn limit
 and remaining allowance. The gateway sees the conversation and available
 tool definitions during quoting. Keep secrets out of the workspace.
 
-The pilot accepts 1,000 credits per million input tokens and 4,000 per
-million output tokens. The quote reserves room for one input token per
+Goose accepts two rate sheets for this model. Always inspect the offer
+before choosing a spending limit.
+
+| Pilot | Input per million | Output per million | Example turn ceiling |
+| --- | ---: | ---: | ---: |
+| Original | 1,000 | 4,000 | 5 |
+| 100× | 100,000 | 400,000 | 1,000 |
+
+For the larger experiment, verify that the metered offer accepts a tender
+of 10,000 and the gateway supports refreshing that much change. The full
+balance must fit the selected route even if the authorized charge is
+smaller. Goose refuses the purchase before tender if either limit is too
+low. Fixed-price Mistral keeps its own advertised limit.
+
+If a profile already holds credits, keep it intact. For a separate test
+balance, set an absolute `GOOSE_PATH_ROOT` for the experiment in a new
+terminal before funding. Use the same path for the session, balance and
+recovery commands, and keep the directory until the allowance is spent.
+This separates local files while retaining the system keyring.
+
+The quote reserves room for one input token per
 byte of compact request JSON plus 256 tokens, with up to 1,024 output
 tokens. A large context can reduce the output limit or prevent a quote.
 Try fewer extensions or a fresh session if the context exceeds your cap.
 
 For settlement, Goose checks the saved terms and token counts, then
-rounds up `(input + 4 × output) / 1,000` once per response. For example,
-317 input and 63 output tokens cost one credit. Run `goose clear402 balance`
+rounds up `(input + 4 × output) / divisor` once per response. The divisor
+is 1,000 at the original rate and 10 at 100×. At 100×, 842 input and
+53 output tokens cost 106 credits. Run `goose clear402 balance`
 to see the last metered charge, token counts and remaining credits.
 Nonzero change is refreshed through the same funding gateway as Mistral.
 

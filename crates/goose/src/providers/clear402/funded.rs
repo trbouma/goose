@@ -112,7 +112,7 @@ pub(super) async fn buy_with_cap(
     let purchase = if body["model"] == metered::MODEL {
         let cap = cap
             .filter(|n| (1..=LIMIT).contains(n))
-            .context("Set GOOSE_CLEAR402_MAX_CHARGE to 1–10 credits per metered turn")?;
+            .context("Set GOOSE_CLEAR402_MAX_CHARGE to 1–10,000 credits per metered turn")?;
         api.metered_preflight(body, b.amount, cap).await?
     } else {
         api.preflight(body, b.amount).await?

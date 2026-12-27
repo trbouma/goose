@@ -98,7 +98,11 @@ impl Gateway {
                 .as_array()
                 .is_some_and(|a| a.iter().any(|o| asset(o, "keyset_id")
                     && o["fee"] == 0
-                    && o["max_amount"].as_u64().unwrap_or(0) >= amount - 1
+                    && o.get("max_refresh_amount")
+                        .unwrap_or(&o["max_amount"])
+                        .as_u64()
+                        .unwrap_or(0)
+                        >= amount - 1
                     && o["refresh"] == REFRESH
                     && o["recovery_seconds"] == 86400)),
             "Change refresh unavailable"
@@ -133,7 +137,7 @@ impl Gateway {
             "Metered allowance too large"
         );
         let bound = metered::input_bound(&body)?;
-        ensure!(bound+4<=cap*1000,"Context exceeds the {cap}-credit ceiling. Reduce tools or history. No payment submitted");
+        metered::output_budget(&offer, cap, bound)?;
         if amount > 1 {
             self.check_refresh(amount).await?;
         }

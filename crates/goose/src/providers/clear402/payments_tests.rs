@@ -506,11 +506,12 @@ fn priced_reply(req: &Request, overcharge: bool, prices: Option<(u64, u64)>) -> 
                 .unwrap();
             let bound = metered::input_bound(&data).unwrap();
             let mut t = rates;
-            t["input_bound"] = json!(bound);
+            let pass = req.headers.get(metered::MODE_HEADER).is_some_and(|v|v==metered::PASS_THROUGH);
+            if pass {t["metering_mode"]=json!("pass-through");} else {t["input_bound"] = json!(bound);}
             t["max_charge"] = json!(cap);
             t["request_digest"] = json!(hash(&metered::wire(&json!([data]))));
             let requested = data.get("max_tokens").or_else(|| data.get("max_completion_tokens")).and_then(Value::as_u64).unwrap_or(8192);
-            let available = if parity {(cap-bound).min(4096)} else {((cap * (if experiment {10}else{1000}) - bound) / 4).min(1024)};
+            let available = if pass {4096} else if parity {(cap-bound).min(4096)} else {((cap * (if experiment {10}else{1000}) - bound) / 4).min(1024)};
             t["max_tokens"] = json!(requested.min(available));
             if !req.headers.contains_key("X-Cashu") {
                 let expiry = std::time::SystemTime::now()
@@ -1409,4 +1410,58 @@ async fn clear402_one_credit_per_input_and_output_token() {
     let balance = load(&j).unwrap();
     assert_eq!(balance.amount, 99105);
     assert_eq!(balance.token, bundle(99105, "fresh"));
+}
+
+#[tokio::test]
+async fn clear402_pass_through_preserves_large_context_and_replays_saved_mode() {
+    let dir = tempdir().unwrap();
+    let j = Journal::at(dir.path(), |_| Ok([7; 32])).unwrap();
+    deposit(&j, bundle(100000, "start"), 100000).unwrap();
+    let server = MockServer::start().await;
+    let mut api = Gateway::mock(server.uri());
+    Mock::given(wiremock::matchers::header_exists("X-Cashu"))
+        .respond_with(ResponseTemplate::new(503))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(any())
+        .respond_with(|r: &Request| priced_reply(r, false, Some((1000000, 1000000))))
+        .mount(&server)
+        .await;
+    let mut b = deepseek();
+    b["messages"][0]["content"] = json!("x".repeat(12000));
+    assert!(buy_with_cap(&j, &api, b.clone(), Some(10000))
+        .await
+        .is_err());
+    api.context_policy = Some("pass-through".into());
+    assert!(buy_with_cap(&j, &api, b.clone(), Some(10000))
+        .await
+        .is_err());
+    let Stage::Paying(p) = load(&j).unwrap().stage else {
+        panic!("missing reservation")
+    };
+    let t = p.metering.as_ref().unwrap();
+    assert_eq!(metered::payload(&p.body).unwrap(), b);
+    assert!(t.get("input_bound").is_none());
+    assert_eq!(t["max_tokens"], 4096);
+    let token = bundle(100000, "start");
+    let mut r = json!({"id":metered::completion_id(&p,&token).unwrap(),"metering":t,"model":metered::MODEL,
+        "usage":{"prompt_tokens":9800,"completion_tokens":2000,"total_tokens":11800}});
+    assert_eq!(metered::verify(&p, t, &token, &r).unwrap(), 10000);
+    r["usage"]["total_tokens"] = json!(10000);
+    assert!(metered::verify(&p, t, &token, &r).is_err());
+    api.context_policy = None;
+    let result = settle(&j, &api, load(&j).unwrap()).await.unwrap();
+    assert_eq!(result["charged"], 895);
+    assert_eq!(load(&j).unwrap().amount, 99105);
+    let requests = server.received_requests().await.unwrap();
+    let calls: Vec<_> = requests
+        .iter()
+        .filter(|r| r.url.path() == "/v1/chat/completions")
+        .collect();
+    assert_eq!(calls.len(), 3);
+    for call in calls {
+        assert_eq!(call.headers[metered::MODE_HEADER], "pass-through");
+        assert_eq!(call.body_json::<Value>().unwrap(), p.body);
+    }
 }

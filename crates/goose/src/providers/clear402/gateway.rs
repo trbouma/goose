@@ -162,11 +162,12 @@ impl Gateway {
         amount: u64,
         cap: u64,
     ) -> Result<Purchase> {
-        let credit_aware = match self.context_policy.as_deref() {
-            None => false,
-            Some(v) if v == "standard" => false,
-            Some(v) if v == "credit-aware" => true,
-            _ => anyhow::bail!("Set GOOSE_CLEAR402_CONTEXT_POLICY to standard or credit-aware. No payment submitted"),
+        let (credit_aware,pass) = match self.context_policy.as_deref() {
+            None => (false,false),
+            Some(v) if v == "standard" => (false,false),
+            Some(v) if v == "credit-aware" => (true,false),
+            Some(v) if v == metered::PASS_THROUGH => (false,true),
+            _ => anyhow::bail!("Set GOOSE_CLEAR402_CONTEXT_POLICY to standard, credit-aware or pass-through. No payment submitted"),
         };
         let cap = cap.min(amount);
         ensure!(
@@ -183,8 +184,19 @@ impl Gateway {
                 "Too many coding messages. Start a fresh session. No payment submitted"
             );
         }
-        let bound = metered::input_bound(&body)?;
-        metered::output_budget(&offer, cap, bound)?;
+        let bound = if pass {
+            ensure!(
+                body["model"] == metered::MODEL
+                    && body.get("max_charge").is_none()
+                    && (1..=MAX_TURN_CHARGE).contains(&cap),
+                "Invalid pass-through request"
+            );
+            None
+        } else {
+            let n = metered::input_bound(&body)?;
+            metered::output_budget(&offer, cap, n)?;
+            Some(n)
+        };
         if amount > 1 {
             self.check_refresh(amount).await?;
         }
@@ -194,15 +206,15 @@ impl Gateway {
             encoded.len() < 96 * 1024 && encoded.chars().count() <= 65536,
             "Metered coding context too large"
         );
-        let response = coding_request(self.client.post(format!(
+        let mut quote = coding_request(self.client.post(format!(
             "{}{}",
             self.origin,
             metered::CHAT
-        )))
-        .json(&body)
-        .send()
-        .await
-        .map_err(transport_error)?;
+        )));
+        if pass {
+            quote = quote.header(metered::MODE_HEADER, metered::PASS_THROUGH);
+        }
+        let response = quote.json(&body).send().await.map_err(transport_error)?;
         ensure!(
             response.status() == 402,
             "Metered quote HTTP {}. No payment submitted",
@@ -298,6 +310,14 @@ impl Gateway {
             .post(format!("{}{path}", self.origin))
             .header("X-Cashu", private(token)?)
             .header("Idempotency-Key", private(&p.key)?);
+        // Replay the saved purchase mode even if the process policy changed.
+        if path == metered::CHAT
+            && p.metering
+                .as_ref()
+                .is_some_and(|t| t["metering_mode"] == metered::PASS_THROUGH)
+        {
+            request = request.header(metered::MODE_HEADER, metered::PASS_THROUGH);
+        }
         if let Some(q) = &p.quote {
             request = request.header(
                 if p.metering.is_some() {

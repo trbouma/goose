@@ -138,6 +138,29 @@ terminal before funding. Use the same path for the session, balance and
 recovery commands, and keep the directory until the allowance is spent.
 This separates local files while retaining the system keyring.
 
+### Pass-through for metered DeepSeek
+
+To keep Goose’s ordinary conversation intact and skip the conservative
+input estimate, use this policy for one session with a supporting gateway.
+
+```sh
+GOOSE_CLEAR402_DISCOVERY=1 GOOSE_CLEAR402_SPEND=1 \
+GOOSE_CLEAR402_MAX_CHARGE=10000 GOOSE_CLEAR402_CONTEXT_POLICY=pass-through \
+goose session --no-profile --with-builtin developer --provider clear402 \
+  --model numes-btc://deepseek/deepseek-v4.1-flash-1017
+```
+
+Goose checks the quote for explicit pass-through terms before paying.
+There is no automatic fallback. The gateway charges actual reported usage
+up to the smaller of your remaining allowance and per-call ceiling.
+One assignment can require many calls. The entire token remains reserved
+during a purchase. The mode is saved with the quote for recovery even
+if a new session uses another policy.
+
+The output limit remains at most 4,096 tokens. Tool, message and payload
+limits still apply. The usual byte-based budgeting examples below apply
+to standard and credit-aware policies.
+
 ### Choosing a context policy
 
 **Standard is the default.** Leave `GOOSE_CLEAR402_CONTEXT_POLICY` unset

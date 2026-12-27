@@ -6,6 +6,8 @@ use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub(super) const MODE_HEADER: &str = "X-Clear402-Metering";
+pub(super) const PASS_THROUGH: &str = "pass-through";
 pub(super) const MODEL: &str = "numes-btc://deepseek/deepseek-v4.1-flash-1017";
 pub(super) const ROUTE: &str = "metered-numes-deepseek-1017-coding";
 pub(super) const CHAT: &str = "/v1/chat/completions?route=metered-numes-deepseek-1017-coding";
@@ -226,7 +228,7 @@ pub(super) fn purchase(
     body: Value,
     offer: &Value,
     q: Value,
-    bound: u64,
+    bound: Option<u64>,
     cap: u64,
 ) -> Result<Purchase> {
     let quote = q["quote"].as_str().context("Missing metered quote")?;
@@ -244,9 +246,14 @@ pub(super) fn purchase(
             && signature.bytes().all(|b| b.is_ascii_hexdigit()),
         "Invalid or expired metered quote"
     );
-    let limit = requested_output(&body, offer)?.min(output_budget(offer, cap, bound)?);
+    let mut limit = requested_output(&body, offer)?;
     let mut expected = offer.clone();
-    expected["input_bound"] = json!(bound);
+    if let Some(bound) = bound {
+        limit = limit.min(output_budget(offer, cap, bound)?);
+        expected["input_bound"] = json!(bound);
+    } else {
+        expected["metering_mode"] = json!(PASS_THROUGH);
+    }
     expected["max_tokens"] = json!(limit);
     expected["expires_at"] = json!(expiry);
     expected["max_charge"] = json!(cap);
@@ -286,9 +293,14 @@ pub(super) fn verify(p: &Purchase, t: &Value, token: &str, r: &Value) -> Result<
     let o = usage["completion_tokens"]
         .as_u64()
         .context("Missing output usage")?;
+    let pass = t["metering_mode"] == PASS_THROUGH;
     ensure!(
         i > 0
-            && i <= t["input_bound"].as_u64().unwrap_or(0)
+            && (if pass {
+                i <= 1_048_576
+            } else {
+                i <= t["input_bound"].as_u64().unwrap_or(0)
+            })
             && o > 0
             && o <= t["max_tokens"].as_u64().unwrap_or(0)
             && usage["total_tokens"] == i.checked_add(o).context("Invalid token total")?,
@@ -300,6 +312,17 @@ pub(super) fn verify(p: &Purchase, t: &Value, token: &str, r: &Value) -> Result<
         .and_then(|n| n.checked_add(o.checked_mul(rate.output)?))
         .context("Invalid metered charge")?;
     let charge = total.div_ceil(MILLION);
+    if pass {
+        let cap = t["max_charge"]
+            .as_u64()
+            .context("Missing spending ceiling")?;
+        ensure!(
+            (1..=super::protocol::MAX_TURN_CHARGE).contains(&cap)
+                && t["max_charge"] == p.body["max_charge"],
+            "Invalid spending ceiling"
+        );
+        return Ok(charge.min(cap));
+    }
     ensure!(
         charge <= t["max_charge"].as_u64().unwrap_or(0),
         "Charge exceeds metered ceiling"

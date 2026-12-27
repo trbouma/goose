@@ -134,13 +134,33 @@ room for the requested reply (up to 1,024 output tokens). At 100× rates,
 for 1,024 output tokens leaves 14,288 bytes for the request after overhead.
 This is a conservative estimate. Settlement uses actual reported usage.
 
-If needed, Goose shortens older tool results over 640 bytes, oldest first.
-It keeps roughly 256 bytes at each end with an omission marker. The
-outgoing copy retains instructions, tool definitions, calls and arguments,
-and the entire group of tool results at the end of the conversation.
-The local history stays intact. Goose makes no paid summary call.
-Run `goose clear402 balance` to see whether the last settled turn used
-shortened context.
+Goose watches for consecutive inspections of the same file in the current
+user turn. It recognizes simple `cat`, `head -n`, `sed -n 'N,Mp'` and
+numbered `awk` reads, including a leading `cd directory &&`. When at least
+half of a requested range overlaps earlier reads, Goose can include a
+short progress note in an older tool result. The note records requested
+ranges, repeat count and confirmed edit or write responses. A request
+for lines does not prove those lines were returned or understood.
+
+During a read loop, Goose asks the model to advance the task or identify
+the missing detail. This is a hint. It cannot prevent another read.
+An edit, failed command, unrelated tool, different file or parallel batch
+breaks the sequence. A subsequent verification read starts fresh. Goose
+rebuilds the latest progress note locally and flags past reads as potentially
+stale after another action. A new user message resets this tracking.
+
+Goose replaces identical older outputs with a reference to the later
+result when that saves space. Under budget pressure it can keep just
+the first and last 80 bytes of older inspections, respecting UTF-8
+boundaries. The note is omitted if it cannot fit. The usual trimming
+pass can still shorten other older results over 640 bytes to roughly
+256 bytes at each end. The newest tool result group stays intact.
+
+No separate summary purchase or progress database is needed. The note
+counts toward normal model input. Instructions, tool definitions, calls,
+arguments and the local transcript are preserved. Run
+`goose clear402 balance` to see whether Goose adjusted the last settled
+turn’s tool context.
 
 A missing middle section may contain relevant code. Ask for a targeted
 reread before editing if needed. When the remaining context still leaves

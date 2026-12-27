@@ -64,7 +64,7 @@ pub(super) fn fit_context(body: &mut Value, offer: &Value, cap: u64) -> Result<(
         .unwrap_or(1024)
         .min(1024);
     let target = units.saturating_sub(4 * requested);
-    let mut bound = input_bound(body)?;
+    let initial = input_bound(body)?;
     let messages = body["messages"]
         .as_array_mut()
         .context("Expected coding messages")?;
@@ -72,6 +72,11 @@ pub(super) fn fit_context(body: &mut Value, offer: &Value, cap: u64) -> Result<(
         messages.len() <= 128,
         "Too many coding messages. Start a fresh session. No payment submitted"
     );
+    super::inspections::summarize(messages, initial, target.min(65536));
+    let mut bound = input_bound(body)?;
+    let messages = body["messages"]
+        .as_array_mut()
+        .context("Expected coding messages")?;
     let keep_from = messages
         .iter()
         .rposition(|m| m["role"] != "tool")

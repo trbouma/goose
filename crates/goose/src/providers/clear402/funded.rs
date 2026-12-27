@@ -294,7 +294,7 @@ pub async fn command(action: Action) -> Result<()> {
             };
             println!("{} Inference Credits {state}", b.amount);
             if b.last_source.is_some() {
-                println!("Goose shortened earlier tool output for the last settled turn.");
+                println!("Goose adjusted earlier tool context for the last settled turn.");
             }
             if let Some((_, reply)) = b.last.filter(|(_, v)| v.get("charged").is_some()) {
                 println!(

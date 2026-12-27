@@ -896,6 +896,15 @@ async fn clear402_metered_context_tracks_remaining_credit_and_preserves_recent_r
 
 #[tokio::test]
 async fn clear402_trimmed_turn_replays_verbatim_and_blocks_duplicate_spending() {
+    verify_saved_turn(history(25000), 1000).await;
+}
+
+#[tokio::test]
+async fn clear402_inspection_summary_replays_verbatim_and_blocks_duplicate_spending() {
+    verify_saved_turn(repeated_reads(), 2000).await;
+}
+
+async fn verify_saved_turn(original: Value, cap: u64) {
     let dir = tempdir().unwrap();
     let open = || Journal::at(dir.path(), |_| Ok([7; 32])).unwrap();
     let j = open();
@@ -911,8 +920,7 @@ async fn clear402_trimmed_turn_replays_verbatim_and_blocks_duplicate_spending() 
         .respond_with(|req: &Request| coding_reply(req, false, true))
         .mount(&server)
         .await;
-    let original = history(25000);
-    assert!(buy_with_cap(&j, &api, original.clone(), Some(1000))
+    assert!(buy_with_cap(&j, &api, original.clone(), Some(cap))
         .await
         .is_err());
     let Stage::Paying(p) = load(&j).unwrap().stage else {
@@ -940,4 +948,155 @@ async fn clear402_trimmed_turn_replays_verbatim_and_blocks_duplicate_spending() 
     for header in ["Idempotency-Key", "X-Clear402-Metered"] {
         assert_eq!(paid[0].headers[header], paid[1].headers[header]);
     }
+}
+
+fn add_step(body: &mut Value, name: &str, args: Value, output: &str) {
+    let messages = body["messages"].as_array_mut().unwrap();
+    let id = format!("step{}", messages.len());
+    messages.push(json!({"role":"assistant","tool_calls":[{"id":id,"type":"function","function":{"name":name,"arguments":args.to_string()}}]}));
+    messages.push(json!({"role":"tool","tool_call_id":id,"content":output}));
+}
+
+fn repeated_reads() -> Value {
+    let mut b = deepseek();
+    b["tools"][0]["function"]["name"] = json!("shell");
+    b["messages"][0]["content"] = json!("x".repeat(7600));
+    for (i, cmd) in [
+        "ls -la && wc -l index.html",
+        "cat instructions.txt && sed -n '1,120p' index.html",
+        "sed -n '120,250p' index.html",
+        "sed -n '250,342p' index.html",
+        "sed -n '1,60p' index.html",
+        "sed -n '60,120p' index.html",
+        "sed -n '120,200p' index.html",
+        "sed -n '200,250p' index.html",
+        "sed -n '100,160p' index.html",
+        "sed -n '160,200p' index.html",
+        r#"awk 'NR>=120 && NR<=160 {printf "%d: %s\n", NR, $0}' index.html"#,
+        r#"awk 'NR>=160 && NR<=200 {printf "%d: %s\n", NR, $0}' index.html"#,
+    ]
+    .iter()
+    .enumerate()
+    {
+        add_step(
+            &mut b,
+            "shell",
+            json!({"command":format!("cd /game && {cmd}")}),
+            &format!("part {i} {} end", "🍎".repeat(600)),
+        );
+    }
+    b
+}
+
+#[tokio::test]
+async fn clear402_repeated_inspections_fit_the_memory_match_budget() {
+    let server = MockServer::start().await;
+    Mock::given(any())
+        .respond_with(|req: &Request| coding_reply(req, false, true))
+        .mount(&server)
+        .await;
+    let api = Gateway::mock(server.uri());
+    let original = repeated_reads();
+    assert!(metered::input_bound(&original).unwrap() > 20000);
+    let p = api
+        .metered_preflight(original.clone(), 5313, 2000)
+        .await
+        .unwrap();
+    let t = p.metering.unwrap();
+    assert_eq!(t["max_charge"], 2000);
+    let m = p.body["messages"].as_array().unwrap();
+    let last = m.len() - 1;
+    assert_eq!(m[last], original["messages"][last]);
+    for (i, item) in m.iter().enumerate() {
+        if item["role"] == "tool" {
+            assert_eq!(
+                item["tool_call_id"],
+                original["messages"][i]["tool_call_id"]
+            );
+        } else {
+            assert_eq!(item, &original["messages"][i]);
+        }
+    }
+    let note = m[last - 2]["content"].as_str().unwrap();
+    assert!(
+        note.contains("10 consecutive reads") && note.contains("1-342") && note.contains("No edit")
+    );
+    assert!(
+        t["max_tokens"].as_u64().unwrap() >= 512,
+        "bound={}, output={}",
+        t["input_bound"],
+        t["max_tokens"]
+    );
+    assert!(server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .all(|r| !r.headers.contains_key("X-Cashu")));
+}
+
+#[test]
+fn clear402_inspection_summary_respects_edits_and_distinct_reads() {
+    let mut b = deepseek();
+    let output = "unchanged result".repeat(35);
+    for cmd in [
+        "head -n 100 app.rs",
+        "sed -n '100,200p' app.rs",
+        "cat other.rs",
+        "cat other.rs | sort",
+        "cat other.rs",
+    ] {
+        add_step(&mut b, "developer__shell", json!({"command":cmd}), &output);
+    }
+    let before = b.clone();
+    metered::fit_context(&mut b, &offer(), 100).unwrap();
+    assert_eq!(b, before);
+    add_step(
+        &mut b,
+        "edit",
+        json!({"path":"other.rs"}),
+        "Edited other.rs (20 lines -> 20 lines)",
+    );
+    add_step(&mut b, "shell", json!({"command":"cat other.rs"}), &output);
+    let mut one = b.clone();
+    metered::fit_context(&mut one, &offer(), 100).unwrap();
+    assert_eq!(one, b);
+    add_step(&mut b, "shell", json!({"command":"cat other.rs"}), &output);
+    let mut changed = b.clone();
+    metered::fit_context(&mut changed, &offer(), 100).unwrap();
+    let m = changed["messages"].as_array().unwrap();
+    assert_eq!(m.last().unwrap()["content"], output);
+    let summary = m[m.len() - 3]["content"].as_str().unwrap();
+    assert!(summary.contains("Identical output") && summary.contains("since last user message: 1"));
+    add_step(
+        &mut b,
+        "shell",
+        json!({"command":"cat other.rs"}),
+        "Command exited with code 1",
+    );
+    let failed = b.clone();
+    metered::fit_context(&mut b, &offer(), 100).unwrap();
+    assert_eq!(
+        b["messages"].as_array().unwrap().last(),
+        failed["messages"].as_array().unwrap().last()
+    );
+    assert!(b.to_string().contains("Earlier reads may be stale"));
+    let mut edited = failed;
+    add_step(
+        &mut edited,
+        "developer__edit",
+        json!({"path":"other.rs"}),
+        "Edited other.rs (20 lines -> 24 lines)",
+    );
+    let mut projected = edited.clone();
+    metered::fit_context(&mut projected, &offer(), 100).unwrap();
+    assert!(projected.to_string().contains("since last user message: 2"));
+    assert!(!projected.to_string().contains("No edit in this run"));
+    edited["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role":"user","content":"New task"}));
+    let next = edited.clone();
+    metered::fit_context(&mut edited, &offer(), 100).unwrap();
+    assert_eq!(edited, next);
 }

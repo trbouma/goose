@@ -2,6 +2,7 @@
 //! Never map those prices into Goose's USD-per-token fields.
 mod funded;
 mod gateway;
+mod inspections;
 mod journal;
 mod metered;
 #[cfg(test)]

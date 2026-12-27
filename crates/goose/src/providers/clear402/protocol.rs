@@ -15,7 +15,8 @@ pub(super) const UNIT: &str = "cmu-008057f10479383f";
 pub(super) const KEYSET: &str =
     "01cce3f368fe30d2557424c024ad6f6d5320f7934129c7d6b914fd9e2e5e3354e7";
 pub(super) const REFRESH: &str = "/v1/funding/refresh";
-pub(super) const LIMIT: u64 = 10_000;
+pub(super) const MAX_ALLOWANCE: u64 = 100_000;
+pub(super) const MAX_TURN_CHARGE: u64 = 10_000;
 
 fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write;
@@ -86,8 +87,8 @@ pub(super) fn challenge(data: &str, amount: u64) -> Result<()> {
 }
 pub(super) fn proofs(token: &str, amount: u64) -> Result<HashSet<String>> {
     ensure!(
-        (1..=LIMIT).contains(&amount),
-        "Use a token worth 1 to 10,000 Inference Credits"
+        (1..=MAX_ALLOWANCE).contains(&amount),
+        "Use a token worth 1 to 100,000 Inference Credits"
     );
     let data = decode(token, "cashuB")?;
     ensure!(

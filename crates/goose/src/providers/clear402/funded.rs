@@ -114,7 +114,7 @@ pub(super) async fn buy_with_cap(
     proofs(&b.token, b.amount)?;
     let purchase = if body["model"] == metered::MODEL {
         let cap = cap
-            .filter(|n| (1..=LIMIT).contains(n))
+            .filter(|n| (1..=MAX_TURN_CHARGE).contains(n))
             .context("Set GOOSE_CLEAR402_MAX_CHARGE to 1–10,000 credits per metered turn")?;
         let mut purchase = api.metered_preflight(body, b.amount, cap).await?;
         let submitted = fingerprint(&metered::payload(&purchase.body)?);

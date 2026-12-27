@@ -34,7 +34,7 @@ authorize spending or establish tool support.
 ## Load a small allowance
 
 Use a build with the default system keyring enabled. Issue one ordinary
-cashuB token worth **1 to 10,000 Inference Credits** in OakGate. Choose only
+cashuB token worth **1 to 100,000 Inference Credits** in OakGate. Choose only
 the amount you are prepared to spend. This is one local balance shared
 across sessions in the same Goose profile. The full remaining token goes
 to Clear402 on each purchase. The token itself limits total spending,
@@ -119,10 +119,16 @@ tools and history when sizing the ceiling. The setup check only requests
 an unpaid quote. It never raises your spending limit.
 
 For the larger experiment, verify that the metered offer accepts a tender
-of 10,000 and the gateway supports refreshing that much change. The full
+of 100,000 and the gateway supports refreshing that much change. The full
 balance must fit the selected route even if the authorized charge is
 smaller. Goose refuses the purchase before tender if either limit is too
 low. Fixed-price Mistral keeps its own advertised limit.
+
+An 80,000-credit token with `GOOSE_CLEAR402_MAX_CHARGE=4000` still
+authorizes at most 4,000 credits per turn. At one credit per token,
+895 tokens cost 895 credits and leave 79,105. The per-turn setting
+remains mandatory and cannot exceed 10,000. During recovery the full
+tender stays reserved until settlement or verified cancellation.
 
 If a profile already holds credits, keep it intact. For a separate test
 balance, set an absolute `GOOSE_PATH_ROOT` for the experiment in a new

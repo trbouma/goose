@@ -119,7 +119,7 @@ fn clear402_private_journal_and_funding_limits() {
     let t = token(2, "start");
     assert!(open(5).is_err());
     assert!(deposit(&j, t.clone(), 1).is_err());
-    assert!(deposit(&j, token(16384, "invalid"), 16384).is_err());
+    assert!(deposit(&j, token(131072, "invalid"), 131072).is_err());
     assert!(deposit(&j, "cashuBbad".into(), 2).is_err());
     deposit(&j, t.clone(), 2).unwrap();
     assert!(deposit(&j, t.clone(), 2).is_err());
@@ -469,12 +469,16 @@ fn coding_reply(req: &Request, overcharge: bool, experiment: bool) -> ResponseTe
 fn priced_reply(req: &Request, overcharge: bool, prices: Option<(u64, u64)>) -> ResponseTemplate {
     let experiment = prices.is_some();
     let parity = prices == Some((1000000, 1000000));
-    let change = if parity { 9105 } else { 9894 };
+    let tender = if parity { 100000 } else { 10000 };
+    let change = if parity { 99105 } else { 9894 };
     let mut rates = offer();
     if let Some((input, output)) = prices {
         rates["input_per_million"] = json!(input);
         rates["output_per_million"] = json!(output);
-        rates["max_tender"] = json!(10000);
+        rates["max_tender"] = json!(tender);
+        if parity {
+            rates["max_charge_limit"] = json!(10000);
+        }
         rates.as_object_mut().unwrap().remove("rate_version");
         rates["rate_version"] = json!(hash(&metered::wire(&json!([rates]))));
     }
@@ -544,7 +548,7 @@ fn priced_reply(req: &Request, overcharge: bool, prices: Option<(u64, u64)>) -> 
             }
             if experiment{
                 r["usage"]=json!({"prompt_tokens":842,"completion_tokens":53,"total_tokens":895});
-                r["payment"]=json!({"mint":MINT,"unit":UNIT,"keyset":KEYSET,"received":10000,"charged":10000-change,"change":change,"change_token":bundle(change,"change")});
+                r["payment"]=json!({"mint":MINT,"unit":UNIT,"keyset":KEYSET,"received":tender,"charged":tender-change,"change":change,"change_token":bundle(change,"change")});
             }
             if overcharge {
                 r["payment"]["charged"] = json!(3);
@@ -553,7 +557,7 @@ fn priced_reply(req: &Request, overcharge: bool, prices: Option<(u64, u64)>) -> 
             }
             ok.set_body_json(r)
         }
-        "/info" if experiment=>ok.set_body_json(json!({"funding_credits":[{"mint":MINT,"unit":UNIT,"keyset_id":KEYSET,"recovery_seconds":86400,"refresh":REFRESH,"fee":0,"max_amount":1000,"max_refresh_amount":10000}]})),
+        "/info" if experiment=>ok.set_body_json(json!({"funding_credits":[{"mint":MINT,"unit":UNIT,"keyset_id":KEYSET,"recovery_seconds":86400,"refresh":REFRESH,"fee":0,"max_amount":1000,"max_refresh_amount":tender}]})),
         REFRESH if experiment=>ok.set_body_json(json!({"mint":MINT,"unit":UNIT,"keyset_id":KEYSET,"amount":change,"token":bundle(change,"fresh")})),
         REFRESH => ok.set_body_json(
             json!({"mint":MINT,"unit":UNIT,"keyset_id":KEYSET,"amount":2,"token":token(2,"fresh")}),
@@ -676,7 +680,7 @@ async fn clear402_metered_guards_and_cancel() {
 async fn clear402_public_metered_challenge() {
     let p = Gateway::new()
         .unwrap()
-        .metered_preflight(deepseek(), 10, 4)
+        .metered_preflight(deepseek(), 100000, 4000)
         .await
         .unwrap();
     assert_eq!(p.metering.unwrap()["prompt_overhead"], 256);
@@ -782,7 +786,7 @@ fn bundle(amount: u64, label: &str) -> String {
         .step_by(2)
         .map(|i| u8::from_str_radix(KEYSET.get(i..i + 2).unwrap(), 16).unwrap())
         .collect();
-    let notes: Vec<_> = (0..16)
+    let notes: Vec<_> = (0..17)
         .map(|i| 1u64 << i)
         .filter(|n| n & amount != 0)
         .map(|n| cbor!({"a"=>n,"s"=>format!("{label}-{n}"),"c"=>Cbor::Bytes(vec![2;33])}).unwrap())
@@ -801,7 +805,7 @@ async fn clear402_large_allowance_and_metered_recovery() {
     let dir = tempdir().unwrap();
     let open = || Journal::at(dir.path(), |_| Ok([7; 32])).unwrap();
     let j = open();
-    assert!(deposit(&j, bundle(10001, "over"), 10001).is_err());
+    assert!(deposit(&j, bundle(100001, "over"), 100001).is_err());
     deposit(&j, bundle(10000, "start"), 10000).unwrap();
     let server = MockServer::start().await;
     let api = Gateway::mock(server.uri());
@@ -1354,7 +1358,7 @@ async fn clear402_renewal_keeps_unrelated_history_trimmed_and_refuses_tiny_budge
 async fn clear402_one_credit_per_input_and_output_token() {
     let dir = tempdir().unwrap();
     let j = Journal::at(dir.path(), |_| Ok([7; 32])).unwrap();
-    deposit(&j, bundle(10000, "start"), 10000).unwrap();
+    deposit(&j, bundle(100000, "start"), 100000).unwrap();
     let server = MockServer::start().await;
     let api = Gateway::mock(server.uri());
     Mock::given(any())
@@ -1368,9 +1372,20 @@ async fn clear402_one_credit_per_input_and_output_token() {
     b["messages"][0]["content"] = json!("x".repeat(1000));
     assert!(buy_with_cap(&j, &api, b.clone(), Some(1000)).await.is_err());
     assert!(matches!(load(&j).unwrap().stage, Stage::Ready));
+    for cap in [None, Some(0), Some(10001), Some(100000)] {
+        assert!(buy_with_cap(&j, &api, b.clone(), cap).await.is_err());
+        assert!(matches!(load(&j).unwrap().stage, Stage::Ready));
+    }
     let result = buy_with_cap(&j, &api, b, Some(4000)).await.unwrap();
+    let requests = server.received_requests().await.unwrap();
+    let paid: Vec<_> = requests
+        .iter()
+        .filter(|r| r.headers.contains_key("X-Cashu"))
+        .collect();
+    assert_eq!(paid.len(), 1);
+    assert_eq!(paid[0].body_json::<Value>().unwrap()["max_charge"], 4000);
     assert_eq!(result["charged"], 895);
     let balance = load(&j).unwrap();
-    assert_eq!(balance.amount, 9105);
-    assert_eq!(balance.token, bundle(9105, "fresh"));
+    assert_eq!(balance.amount, 99105);
+    assert_eq!(balance.token, bundle(99105, "fresh"));
 }

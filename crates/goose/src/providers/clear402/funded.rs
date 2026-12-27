@@ -55,11 +55,13 @@ pub(super) fn conversation(
             body["tools"] = json!([]);
         }
     }
-    let encoded = body.to_string();
-    ensure!(
-        encoded.chars().count() <= 65536 && encoded.len() < 96 * 1024,
-        "Clear402 coding context too large"
-    );
+    if model.model_name != metered::MODEL {
+        let encoded = body.to_string();
+        ensure!(
+            encoded.chars().count() <= 65536 && encoded.len() < 96 * 1024,
+            "Clear402 coding context too large"
+        );
+    }
     Ok(body)
 }
 
@@ -75,6 +77,7 @@ pub(super) fn deposit(j: &Journal, token: String, amount: u64) -> Result<()> {
         token,
         stage: Stage::Ready,
         last: None,
+        last_source: None,
     })
 }
 
@@ -102,10 +105,10 @@ pub(super) async fn buy_with_cap(
         "Clear402 payment pending. Use goose clear402 recover"
     );
     ensure!(b.amount > 0, "Inference Credits depleted");
+    let source = fingerprint(&body);
     ensure!(
-        !b.last
-            .as_ref()
-            .is_some_and(|(id, _)| *id == fingerprint(&body)),
+        b.last_source.as_ref() != Some(&source)
+            && !b.last.as_ref().is_some_and(|(id, _)| *id == source),
         "This turn already settled. Inspect goose clear402 last before continuing"
     );
     proofs(&b.token, b.amount)?;
@@ -113,7 +116,16 @@ pub(super) async fn buy_with_cap(
         let cap = cap
             .filter(|n| (1..=LIMIT).contains(n))
             .context("Set GOOSE_CLEAR402_MAX_CHARGE to 1–10,000 credits per metered turn")?;
-        api.metered_preflight(body, b.amount, cap).await?
+        let mut purchase = api.metered_preflight(body, b.amount, cap).await?;
+        let submitted = fingerprint(&metered::payload(&purchase.body)?);
+        if submitted != source {
+            ensure!(
+                !b.last.as_ref().is_some_and(|(id, _)| *id == submitted),
+                "This turn already settled. Inspect goose clear402 last before continuing"
+            );
+            purchase.source_fingerprint = Some(source);
+        }
+        purchase
     } else {
         api.preflight(body, b.amount).await?
     };
@@ -157,12 +169,8 @@ pub(super) async fn settle(j: &Journal, api: &Gateway, mut b: Balance) -> Result
             answer["usage"] = response["usage"].clone();
             answer["charged"] = json!(charge);
         }
-        let mut original = p.body.clone();
-        original
-            .as_object_mut()
-            .context("Invalid purchase")?
-            .remove("max_charge");
-        let id = fingerprint(&original);
+        let id = fingerprint(&metered::payload(&p.body)?);
+        b.last_source = p.source_fingerprint.clone();
         let remaining = b
             .amount
             .checked_sub(charge)
@@ -285,6 +293,9 @@ pub async fn command(action: Action) -> Result<()> {
                 Stage::Refreshing(_) => "reserved for change refresh",
             };
             println!("{} Inference Credits {state}", b.amount);
+            if b.last_source.is_some() {
+                println!("Goose shortened earlier tool output for the last settled turn.");
+            }
             if let Some((_, reply)) = b.last.filter(|(_, v)| v.get("charged").is_some()) {
                 println!(
                     "Last metered turn used {} credits ({} input, {} output tokens)",

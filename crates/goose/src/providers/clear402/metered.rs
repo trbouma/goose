@@ -51,6 +51,57 @@ fn units_per_credit(terms: &Value) -> Result<u64> {
     }
 }
 
+// Reduce only the outgoing copy. Keep the latest parallel tool results together
+// and retain every tool call, argument, ID and user instruction.
+pub(super) fn fit_context(body: &mut Value, offer: &Value, cap: u64) -> Result<()> {
+    let units = cap
+        .checked_mul(units_per_credit(offer)?)
+        .context("Invalid metered limit")?;
+    let requested = body
+        .get("max_tokens")
+        .or_else(|| body.get("max_completion_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(1024)
+        .min(1024);
+    let target = units.saturating_sub(4 * requested);
+    let mut bound = input_bound(body)?;
+    let messages = body["messages"]
+        .as_array_mut()
+        .context("Expected coding messages")?;
+    ensure!(
+        messages.len() <= 128,
+        "Too many coding messages. Start a fresh session. No payment submitted"
+    );
+    let keep_from = messages
+        .iter()
+        .rposition(|m| m["role"] != "tool")
+        .map_or(0, |i| i + 1);
+    for message in &mut messages[..keep_from] {
+        if bound <= target && bound <= 65536 {
+            break;
+        }
+        if message["role"] != "tool" {
+            continue;
+        }
+        let Some(text) = message["content"].as_str() else {
+            continue;
+        };
+        if text.len() <= 640 {
+            continue;
+        }
+        let start = text.floor_char_boundary(256);
+        let end = text.ceil_char_boundary(text.len() - 256);
+        let excerpt = json!(format!(
+            "{}\n[... earlier tool output omitted by Goose to fit credit budget ...]\n{}",
+            text.get(..start).context("Invalid tool output prefix")?,
+            text.get(end..).context("Invalid tool output suffix")?
+        ));
+        bound -= (message["content"].to_string().len() - excerpt.to_string().len()) as u64;
+        message["content"] = excerpt;
+    }
+    Ok(())
+}
+
 pub(super) fn output_budget(offer: &Value, cap: u64, bound: u64) -> Result<u64> {
     let available = cap
         .checked_mul(units_per_credit(offer)?)
@@ -101,7 +152,7 @@ pub(super) fn input_bound(body: &Value) -> Result<u64> {
     );
     Ok(body.to_string().len() as u64 + 256)
 }
-fn payload(body: &Value) -> Result<Value> {
+pub(super) fn payload(body: &Value) -> Result<Value> {
     let mut data = body.clone();
     data.as_object_mut()
         .context("Invalid coding request")?
@@ -151,6 +202,7 @@ pub(super) fn purchase(
         key: retry_key(),
         quote: Some(quote.to_owned()),
         metering: Some(expected),
+        source_fingerprint: None,
     })
 }
 pub(super) fn completion_id(p: &Purchase, token: &str) -> Result<String> {

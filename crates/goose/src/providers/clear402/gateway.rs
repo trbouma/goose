@@ -151,14 +151,16 @@ impl Gateway {
             offer["max_tender"].as_u64().is_some_and(|v| v >= amount),
             "Metered allowance too large"
         );
+        metered::fit_context(&mut body, &offer, cap)?;
         let bound = metered::input_bound(&body)?;
         metered::output_budget(&offer, cap, bound)?;
         if amount > 1 {
             self.check_refresh(amount).await?;
         }
         body["max_charge"] = json!(cap);
+        let encoded = body.to_string();
         ensure!(
-            body.to_string().len() < 96 * 1024,
+            encoded.len() < 96 * 1024 && encoded.chars().count() <= 65536,
             "Metered coding context too large"
         );
         let response = coding_request(self.client.post(format!(
@@ -255,6 +257,7 @@ impl Gateway {
             key: retry_key(),
             quote,
             metering: None,
+            source_fingerprint: None,
         })
     }
 

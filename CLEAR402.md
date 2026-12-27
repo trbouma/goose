@@ -124,10 +124,36 @@ terminal before funding. Use the same path for the session, balance and
 recovery commands, and keep the directory until the allowance is spent.
 This separates local files while retaining the system keyring.
 
-The quote reserves room for one input token per
-byte of compact request JSON plus 256 tokens, with up to 1,024 output
-tokens. A large context can reduce the output limit or prevent a quote.
-Try fewer extensions or a fresh session if the context exceeds your cap.
+### Automatic context management
+
+Before each new metered DeepSeek quote, Goose uses the smaller of the
+remaining balance and `GOOSE_CLEAR402_MAX_CHARGE`. It budgets one input
+token per byte of compact request JSON plus 256 tokens, and tries to leave
+room for the requested reply (up to 1,024 output tokens). At 100× rates,
+1,864 remaining credits allow 18,640 weighted units. Reserving 4,096 units
+for 1,024 output tokens leaves 14,288 bytes for the request after overhead.
+This is a conservative estimate. Settlement uses actual reported usage.
+
+If needed, Goose shortens older tool results over 640 bytes, oldest first.
+It keeps roughly 256 bytes at each end with an omission marker. The
+outgoing copy retains instructions, tool definitions, calls and arguments,
+and the entire group of tool results at the end of the conversation.
+The local history stays intact. Goose makes no paid summary call.
+Run `goose clear402 balance` to see whether the last settled turn used
+shortened context.
+
+A missing middle section may contain relevant code. Ask for a targeted
+reread before editing if needed. When the remaining context still leaves
+too little room, the quote can allow a shorter reply. If no output fits,
+Goose stops before payment. Start a fresh session with a short progress
+note or fewer extensions. Trimming cannot guarantee an assignment will
+finish within the allowance.
+
+Recovery reuses the exact saved request. It never trims a pending turn.
+Goose remembers both the original and submitted versions of the last
+shortened turn to prevent accidental repeat purchases.
+
+### Settlement
 
 For settlement, Goose checks the saved terms and token counts, then
 rounds up `(input + 4 × output) / divisor` once per response. The divisor

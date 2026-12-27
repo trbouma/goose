@@ -522,6 +522,7 @@ fn coding_reply(req: &Request, overcharge: bool, experiment: bool) -> ResponseTe
                 key: req.headers["Idempotency-Key"].to_str().unwrap().into(),
                 quote: Some(quote.into()),
                 metering: None,
+                source_fingerprint: None,
             };
             let first = token_in == token(4, "original");
             let mut r = reply(&token(if first { 2 } else { 1 }, "start"));
@@ -824,4 +825,119 @@ async fn clear402_large_allowance_and_metered_recovery() {
     assert_eq!(balance.token, bundle(9894, "fresh"));
     assert!(matches!(balance.stage, Stage::Ready));
     assert!(api.preflight(body(), 9894).await.is_err());
+}
+
+fn history(size: usize) -> Value {
+    let mut body = deepseek();
+    let messages = body["messages"].as_array_mut().unwrap();
+    for (id, result) in [
+        ("previous", format!("first{}last", "🍎".repeat(size))),
+        ("current", "recent result".to_string()),
+    ] {
+        messages.push(json!({"role":"assistant","tool_calls":[{"id":id,"type":"function","function":{"name":"read_score","arguments":"{}"}}]}));
+        messages.push(json!({"role":"tool", "tool_call_id":id, "content":result}));
+    }
+    body
+}
+
+#[tokio::test]
+async fn clear402_metered_context_tracks_remaining_credit_and_preserves_recent_results() {
+    let server = MockServer::start().await;
+    Mock::given(any())
+        .respond_with(|req: &Request| coding_reply(req, false, true))
+        .mount(&server)
+        .await;
+    let api = Gateway::mock(server.uri());
+    let original = history(5000);
+    let full = api
+        .metered_preflight(original.clone(), 5441, 3000)
+        .await
+        .unwrap();
+    assert_eq!(full.body["messages"], original["messages"]);
+
+    for (balance, ceiling) in [(1864, 3000), (5441, 1864)] {
+        let p = api
+            .metered_preflight(original.clone(), balance, ceiling)
+            .await
+            .unwrap();
+        assert_eq!(p.body["max_charge"], 1864);
+        assert_eq!(p.metering.unwrap()["max_tokens"], 1024);
+        let excerpt = p.body["messages"][3]["content"].as_str().unwrap();
+        assert!(
+            excerpt.starts_with("first")
+                && excerpt.ends_with("last")
+                && excerpt.contains("omitted")
+        );
+        let mut expected = original.clone();
+        expected["messages"][3]["content"] = json!(excerpt);
+        expected["max_charge"] = json!(1864);
+        assert_eq!(p.body, expected);
+    }
+    let mut too_large = original;
+    too_large["messages"][5]["content"] = json!("z".repeat(20000));
+    let dir = tempdir().unwrap();
+    let j = Journal::at(dir.path(), |_| Ok([3; 32])).unwrap();
+    deposit(&j, bundle(1864, "start"), 1864).unwrap();
+    assert!(buy_with_cap(&j, &api, too_large, Some(3000))
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("No payment submitted"));
+    let balance = load(&j).unwrap();
+    assert_eq!(balance.amount, 1864);
+    assert!(matches!(balance.stage, Stage::Ready));
+    assert!(server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .all(|req| !req.headers.contains_key("X-Cashu")));
+}
+
+#[tokio::test]
+async fn clear402_trimmed_turn_replays_verbatim_and_blocks_duplicate_spending() {
+    let dir = tempdir().unwrap();
+    let open = || Journal::at(dir.path(), |_| Ok([7; 32])).unwrap();
+    let j = open();
+    deposit(&j, bundle(10000, "start"), 10000).unwrap();
+    let server = MockServer::start().await;
+    let api = Gateway::mock(server.uri());
+    Mock::given(wiremock::matchers::header_exists("X-Cashu"))
+        .respond_with(ResponseTemplate::new(503))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(any())
+        .respond_with(|req: &Request| coding_reply(req, false, true))
+        .mount(&server)
+        .await;
+    let original = history(25000);
+    assert!(buy_with_cap(&j, &api, original.clone(), Some(1000))
+        .await
+        .is_err());
+    let Stage::Paying(p) = load(&j).unwrap().stage else {
+        panic!("Expected saved purchase")
+    };
+    assert!(p.source_fingerprint.is_some());
+    let mut compact = p.body.clone();
+    compact.as_object_mut().unwrap().remove("max_charge");
+    assert_ne!(compact, original);
+    drop(j);
+    let j = open();
+    settle(&j, &api, load(&j).unwrap()).await.unwrap();
+    assert_eq!(load(&j).unwrap().amount, 9894);
+    for input in [original, compact] {
+        let err = buy_with_cap(&j, &api, input, Some(3000)).await.unwrap_err();
+        assert!(err.to_string().contains("already settled"));
+    }
+    let requests = server.received_requests().await.unwrap();
+    let paid: Vec<_> = requests
+        .iter()
+        .filter(|r| r.headers.contains_key("X-Cashu"))
+        .collect();
+    assert_eq!(paid.len(), 2);
+    assert_eq!(paid[0].body, paid[1].body);
+    for header in ["Idempotency-Key", "X-Clear402-Metered"] {
+        assert_eq!(paid[0].headers[header], paid[1].headers[header]);
+    }
 }

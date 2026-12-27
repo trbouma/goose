@@ -19,6 +19,9 @@ pub(super) struct Purchase {
     pub quote: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metering: Option<Value>,
+    // Local duplicate guard only. The quoted body is always replayed verbatim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_fingerprint: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -40,6 +43,8 @@ pub(super) struct Balance {
     pub amount: u64,
     pub stage: Stage,
     pub last: Option<(String, Value)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_source: Option<String>,
 }
 
 pub(super) struct Journal {

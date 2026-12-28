@@ -72,20 +72,54 @@ pub(super) fn wire(value: &Value) -> String {
 const MILLION: u64 = 1_000_000;
 struct Rates {
     input: u64,
+    cached: Option<u64>,
     output: u64,
 }
 
 fn rates(terms: &Value) -> Result<Rates> {
-    let input = terms["input_per_million"].as_u64().unwrap_or_default();
-    let output = terms["output_per_million"].as_u64().unwrap_or_default();
-    ensure!(
-        matches!(
-            (input, output),
-            (1_000, 4_000) | (100_000, 400_000) | (MILLION, MILLION)
-        ),
-        "Unexpected metered coding rates"
-    );
-    Ok(Rates { input, output })
+    let input = terms["input_per_million"]
+        .as_u64()
+        .context("Invalid input rate")?;
+    let output = terms["output_per_million"]
+        .as_u64()
+        .context("Invalid output rate")?;
+    let cached = match terms["pricing"].as_str() {
+        Some("metered-v1") => {
+            ensure!(
+                terms.get("cached_input_per_million").is_none()
+                    && matches!(
+                        (input, output),
+                        (1_000, 4_000) | (100_000, 400_000) | (MILLION, MILLION)
+                    ),
+                "Unexpected metered coding rates"
+            );
+            None
+        }
+        Some("metered-v2") => {
+            let cached = terms["cached_input_per_million"]
+                .as_u64()
+                .context("Invalid cached input rate")?;
+            ensure!(
+                cached <= input
+                    && input <= 999_999_999
+                    && (1..=999_999_999).contains(&output)
+                    && terms["usage_fields"]
+                        == json!([
+                            "prompt_tokens",
+                            "completion_tokens",
+                            "prompt_tokens_details.cached_tokens"
+                        ]),
+                "Invalid metered coding rates or usage fields"
+            );
+            Some(cached)
+        }
+        _ => anyhow::bail!("Unsupported Clear402 metered pricing"),
+    };
+    Ok(Rates {
+        input,
+        cached,
+        output,
+    })
 }
 
 fn output_limit(offer: &Value) -> Result<u64> {
@@ -139,13 +173,20 @@ pub(super) fn fit_context(body: &mut Value, offer: &Value, cap: u64) -> Result<(
     let rate = rates(offer)?;
     let units = cap.checked_mul(MILLION).context("Invalid metered limit")?;
     let requested = requested_output(body, offer)?;
-    let target = units.saturating_sub(rate.output * requested) / rate.input;
+    // Budget for a cache miss. Free input still has a context size limit.
+    let room = |tokens| {
+        units
+            .saturating_sub(rate.output * tokens)
+            .checked_div(rate.input)
+            .unwrap_or(max_chars)
+    };
+    let target = room(requested);
     let initial = input_bound(body)?;
     let count = body["messages"]
         .as_array()
         .context("Expected coding messages")?
         .len();
-    let floor = units.saturating_sub(rate.output * requested.min(512)) / rate.input;
+    let floor = room(requested.min(512));
     if count > 128 || initial > floor.min(max_chars) {
         let mut trimmed = body.clone();
         if count <= 128 {
@@ -230,7 +271,7 @@ pub(super) fn output_budget(offer: &Value, cap: u64, bound: u64) -> Result<u64> 
 }
 
 pub(super) fn validate_offer(o: &Value) -> Result<()> {
-    rates(o)?;
+    let rate = rates(o)?;
     output_limit(o)?;
     let coding = &o["coding"];
     ensure!(
@@ -238,14 +279,12 @@ pub(super) fn validate_offer(o: &Value) -> Result<()> {
             && ((o["model"] == MODEL && o["provider"] == "numes-btc")
                 || (o["model"] == QWEN
                     && o["provider"] == "openrouter"
-                    && o["input_per_million"] == MILLION
-                    && o["output_per_million"] == MILLION
+                    && (rate.cached.is_some() || (rate.input, rate.output) == (MILLION, MILLION))
                     && o["max_charge_limit"] == 10000
                     && o["max_tender"] == 100000
                     && o.get("response_model").is_none()
                     && coding["sealed_tool_context"] != true))
             && asset(o, "keyset")
-            && o["pricing"] == "metered-v1"
             && o["denominator"] == 1000000
             && o["rounding"] == "ceil_total"
             && o["prompt_overhead"] == 256
@@ -367,8 +406,17 @@ pub(super) fn verify(p: &Purchase, t: &Value, token: &str, r: &Value) -> Result<
         "Invalid metered usage"
     );
     let rate = rates(t)?;
-    let total = i
+    let cached = if rate.cached.is_some() {
+        usage["prompt_tokens_details"]["cached_tokens"]
+            .as_u64()
+            .filter(|n| *n <= i)
+            .context("Invalid cached input usage")?
+    } else {
+        0
+    };
+    let total = (i - cached)
         .checked_mul(rate.input)
+        .and_then(|n| n.checked_add(cached.checked_mul(rate.cached.unwrap_or_default())?))
         .and_then(|n| n.checked_add(o.checked_mul(rate.output)?))
         .context("Invalid metered charge")?;
     let charge = total.div_ceil(MILLION);

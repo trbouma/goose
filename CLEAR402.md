@@ -93,7 +93,11 @@ goose session --no-profile --with-builtin developer --provider clear402 \
 ```
 
 The gateway pays OpenRouter. Goose uses your existing Inference Credits
-and checks the one-credit input and output rates, including cached input.
+and discovers the coding rates before each new purchase. The original
+`metered-v1` Qwen offer charges one credit per input or output token.
+For `metered-v2`, inspect the three rates with `goose clear402 qwen`.
+They can change between turns. Goose checks the rate version, compares
+the unpaid quote with the offer and saves those terms before payment.
 The 100,000-credit maximum tender is separate from the 10,000-credit
 per-call ceiling. Standard mode budgets the reply conservatively. Set
 `GOOSE_CLEAR402_CONTEXT_POLICY=pass-through` for this command only if
@@ -129,7 +133,7 @@ It requests an unpaid quote capped at the smaller of your per-turn limit
 and remaining allowance. The gateway sees the conversation and available
 tool definitions during quoting. Keep secrets out of the workspace.
 
-Goose accepts three rate pairs for this model. Always inspect the offer
+Goose accepts three legacy rate pairs for this model under `metered-v1`. Always inspect the offer
 before choosing a spending limit.
 
 | Pilot | Input per million | Output per million | Example turn ceiling |
@@ -298,7 +302,27 @@ shortened turn to prevent accidental repeat purchases.
 
 ### Settlement
 
-For settlement, Goose checks the saved terms and token counts, then
+For `metered-v2`, the offer gives whole credits per million tokens.
+Goose verifies the receipt against the saved quote. It subtracts
+`usage.prompt_tokens_details.cached_tokens` from total prompt tokens
+to find uncached input. A missing or inconsistent cached count in a
+v2 receipt stops settlement and keeps the reservation for recovery.
+
+```text
+weighted = uncached_input × input_per_million
+         + cached_input × cached_input_per_million
+         + output × output_per_million
+credits = ceil(weighted / 1,000,000)
+```
+
+The cached rate can range from zero to the uncached rate. Standard
+and credit-aware modes budget for a cache miss. With both input rates
+at zero and output at 4,000,000 per million, 267 output tokens cost
+1,068 credits. A 10,000-credit ceiling allows 2,500 output tokens
+in Standard mode. Pass-through applies the ceiling after rounding.
+Context size and message limits still apply when input is free.
+
+For `metered-v1`, Goose checks the saved terms and token counts, then
 rounds up `(input × input_rate + output × output_rate) / 1,000,000` once
 per response. At 100×, 842 input and 53 output tokens cost 106 credits.
 At one credit per token, the same usage costs 895 and returns 9,105

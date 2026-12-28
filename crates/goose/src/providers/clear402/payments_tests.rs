@@ -501,15 +501,31 @@ fn mock_metered(
     output: u64,
     qwen: bool,
 ) -> ResponseTemplate {
+    mock_pricing(req, overcharge, prices, output, qwen, None)
+}
+
+fn mock_pricing(
+    req: &Request,
+    overcharge: bool,
+    prices: Option<(u64, u64)>,
+    output: u64,
+    qwen: bool,
+    cached: Option<u64>,
+) -> ResponseTemplate {
     let query = if qwen {
         "route=metered-openrouter-qwen3-coder"
     } else {
         "route=metered-numes-deepseek-1017-coding"
     };
     let experiment = prices.is_some();
-    let parity = prices == Some((1000000, 1000000));
+    let parity = prices == Some((1000000, 1000000)) || cached.is_some();
     let tender = if parity { 100000 } else { 10000 };
-    let change = if parity { 99105 } else { 9894 };
+    let change = match cached {
+        Some(0) => 99788,
+        Some(_) => 99576,
+        None if parity => 99105,
+        None => 9894,
+    };
     let mut rates = offer();
     if let Some((input, output_rate)) = prices {
         rates["input_per_million"] = json!(input);
@@ -530,6 +546,15 @@ fn mock_metered(
             rates["provider"] = json!("openrouter");
             rates["model"] = json!(metered::QWEN);
             rates["coding"]["sealed_tool_context"] = json!(false);
+        }
+        if let Some(rate) = cached {
+            rates["pricing"] = json!("metered-v2");
+            rates["cached_input_per_million"] = json!(rate);
+            rates["usage_fields"] = json!([
+                "prompt_tokens",
+                "completion_tokens",
+                "prompt_tokens_details.cached_tokens"
+            ]);
         }
         rates.as_object_mut().unwrap().remove("rate_version");
         rates["rate_version"] = json!(hash(&metered::wire(&json!([rates]))));
@@ -561,7 +586,7 @@ fn mock_metered(
             t["max_charge"] = json!(cap);
             t["request_digest"] = json!(hash(&metered::wire(&json!([data]))));
             let requested = data.get("max_tokens").or_else(|| data.get("max_completion_tokens")).and_then(Value::as_u64).unwrap_or(output);
-            let available = if pass {output} else if parity {(cap-bound).min(output)} else {((cap * (if experiment {10}else{1000}) - bound) / 4).min(1024)};
+            let available = if pass {output} else if cached == Some(0) {cap/4} else if parity {(cap-bound).min(output)} else {((cap * (if experiment {10}else{1000}) - bound) / 4).min(1024)};
             t["max_tokens"] = json!(requested.min(available));
             if !req.headers.contains_key("X-Cashu") {
                 let expiry = std::time::SystemTime::now()
@@ -603,6 +628,9 @@ fn mock_metered(
             }
             if experiment{
                 r["usage"]=json!({"prompt_tokens":842,"completion_tokens":53,"total_tokens":895});
+                if cached.is_some() {
+                    r["usage"]["prompt_tokens_details"] = json!({"cached_tokens":700});
+                }
                 r["payment"]=json!({"mint":MINT,"unit":UNIT,"keyset":KEYSET,"received":tender,"charged":tender-change,"change":change,"change_token":bundle(change,"change")});
             }
             if overcharge {
@@ -1687,4 +1715,120 @@ async fn clear402_qwen_selects_only_matching_offer_and_recovers_original_route()
     next["model"] = json!(metered::QWEN);
     let p = api.metered_preflight(next, 99105, 10000).await.unwrap();
     api.cancel(&p, &load(&j).unwrap().token).await.unwrap();
+}
+
+#[tokio::test]
+async fn clear402_qwen_dynamic_pricing_recovery_and_change() {
+    for (mode, input, cached, expected) in [
+        ("standard", 0, 0, 212),
+        ("credit-aware", 0, 0, 212),
+        ("pass-through", 1_000_000, 100_000, 424),
+    ] {
+        let server = MockServer::start().await;
+        let mut api = Gateway::mock(server.uri());
+        api.context_policy = Some(mode.into());
+        Mock::given(wiremock::matchers::header_exists("X-Cashu"))
+            .respond_with(ResponseTemplate::new(503))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(any())
+            .respond_with(move |r: &Request| {
+                mock_pricing(
+                    r,
+                    false,
+                    Some((input, 4_000_000)),
+                    16384,
+                    true,
+                    Some(cached),
+                )
+            })
+            .mount(&server)
+            .await;
+        let dir = tempdir().unwrap();
+        let j = Journal::at(dir.path(), |_| Ok([7; 32])).unwrap();
+        deposit(&j, bundle(100000, "start"), 100000).unwrap();
+        let mut b = deepseek();
+        b["model"] = json!(metered::QWEN);
+        // The synthetic provider reports 842 prompt tokens, even on a cache hit.
+        b["messages"][0]["content"] = json!("Inspect the game. ".repeat(80));
+        b["max_tokens"] = json!(16384);
+        assert!(buy_with_cap(&j, &api, b, Some(10000)).await.is_err());
+        let Stage::Paying(p) = load(&j).unwrap().stage else {
+            panic!("Missing reservation")
+        };
+        let t = p.metering.as_ref().unwrap();
+        assert_eq!(
+            t["max_tokens"],
+            if mode == "pass-through" { 16384 } else { 2500 }
+        );
+        let result = settle(&j, &api, load(&j).unwrap()).await.unwrap();
+        assert_eq!(result["charged"], expected);
+        assert_eq!(load(&j).unwrap().amount, 100000 - expected);
+        assert_eq!(
+            server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .filter(|r| r.url.path() == "/v1/models")
+                .count(),
+            1
+        );
+    }
+}
+
+#[tokio::test]
+async fn clear402_cached_usage_rounding_and_invalid_terms() {
+    let server = MockServer::start().await;
+    Mock::given(any())
+        .respond_with(|r: &Request| {
+            mock_pricing(
+                r,
+                false,
+                Some((1_000_000, 4_000_000)),
+                16384,
+                true,
+                Some(100_000),
+            )
+        })
+        .mount(&server)
+        .await;
+    let mut api = Gateway::mock(server.uri());
+    api.context_policy = Some("pass-through".into());
+    let offer = api.offer_for(metered::QWEN_ROUTE).await.unwrap();
+    for (field, invalid) in [
+        ("pricing", json!("metered-v3")),
+        ("usage_fields", json!([])),
+        ("cached_input_per_million", json!(1_000_001)),
+        ("cached_input_per_million", Value::Null),
+        ("input_per_million", json!(false)),
+        ("output_per_million", json!(0)),
+        ("output_per_million", json!(1_000_000_000)),
+    ] {
+        let mut bad = offer.clone();
+        bad[field] = invalid;
+        bad.as_object_mut().unwrap().remove("rate_version");
+        bad["rate_version"] = json!(hash(&metered::wire(&json!([bad]))));
+        assert!(metered::validate_offer(&bad).is_err());
+    }
+    let mut b = deepseek();
+    b["model"] = json!(metered::QWEN);
+    let p = api.metered_preflight(b, 100000, 10000).await.unwrap();
+    let t = p.metering.as_ref().unwrap();
+    let tok = bundle(100000, "start");
+    let mut r = api.purchase(&p, &tok).await.unwrap();
+    for bad in [json!(843), json!(-1), json!(0.5), json!("700"), Value::Null] {
+        r["usage"]["prompt_tokens_details"]["cached_tokens"] = bad;
+        assert!(metered::verify(&p, t, &tok, &r).is_err());
+    }
+    r["usage"]["prompt_tokens_details"] = json!({});
+    assert!(metered::verify(&p, t, &tok, &r).is_err());
+    r["usage"]["prompt_tokens_details"] = json!({"cached_tokens":841});
+    assert_eq!(metered::verify(&p, t, &tok, &r).unwrap(), 298);
+    r["usage"]["completion_tokens"] = json!(3000);
+    r["usage"]["total_tokens"] = json!(3842);
+    assert_eq!(metered::verify(&p, t, &tok, &r).unwrap(), 10000);
+    r["metering"]["cached_input_per_million"] = json!(0);
+    assert!(metered::verify(&p, t, &tok, &r).is_err());
 }

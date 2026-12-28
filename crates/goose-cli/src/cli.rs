@@ -840,6 +840,13 @@ enum Clear402Command {
         #[arg(long,value_parser=clap::value_parser!(u64).range(1..=100_000))]
         amount: u64,
     },
+    /// Copy all available credits to the Mac clipboard. Repeat to copy the same withdrawal
+    CashOut {
+        #[arg(long, default_value = "bech32m", value_parser = ["bech32m", "cashuB"])]
+        format: String,
+    },
+    /// Remove the local token only after your wallet has redeemed it
+    ConfirmCashOut,
     /// Inspect the local allowance without displaying tokens
     Balance,
     /// Resume the saved purchase or change refresh without executing tools
@@ -2895,6 +2902,10 @@ pub async fn cli() -> anyhow::Result<()> {
                 Clear402Command::Fund { amount } => Action::Fund(amount),
                 Clear402Command::Metered => Action::Metered,
                 Clear402Command::Qwen => Action::Qwen,
+                Clear402Command::CashOut { format } => Action::CashOut {
+                    legacy: format == "cashuB",
+                },
+                Clear402Command::ConfirmCashOut => Action::ConfirmCashOut,
                 Clear402Command::Balance => Action::Balance,
                 Clear402Command::Recover => Action::Recover,
                 Clear402Command::Cancel => Action::Cancel,
@@ -3061,7 +3072,21 @@ mod tests {
 
     #[test]
     fn clear402_allowance_commands_keep_tokens_off_argv() {
-        for cmd in ["balance", "last", "recover", "cancel", "metered"] {
+        for format in ["cashuB", "bech32m", "invalid"] {
+            assert_eq!(
+                Cli::try_parse_from(["goose", "clear402", "cash-out", "--format", format]).is_ok(),
+                format != "invalid"
+            );
+        }
+        for cmd in [
+            "balance",
+            "last",
+            "recover",
+            "cancel",
+            "metered",
+            "cash-out",
+            "confirm-cash-out",
+        ] {
             assert!(Cli::try_parse_from(["goose", "clear402", cmd]).is_ok());
         }
         for (n, valid) in [

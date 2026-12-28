@@ -33,8 +33,8 @@ authorize spending or establish tool support.
 
 ## Load a small allowance
 
-Use a build with the default system keyring enabled. Issue one ordinary
-cashuB token worth **1 to 100,000 Inference Credits** in OakGate. Choose only
+Use a build with the default system keyring enabled. Issue one Bech32m
+(`cashub1…`) or original `cashuB` token worth **1 to 100,000 Inference Credits** in OakGate. Choose only
 the amount you are prepared to spend. This is one local balance shared
 across sessions in the same Goose profile. The full remaining token goes
 to Clear402 on each purchase. The token itself limits total spending,
@@ -56,7 +56,34 @@ project files. Clear the clipboard after loading. Goose checks the amount,
 mint, unit, full keyset and proof structure locally. Only settlement
 establishes spendability. Never spend another copy. Funding cannot
 overwrite a positive balance or pending operation. Load another token
-once the balance reaches zero. This pilot has no withdrawal or QR flow.
+once the balance reaches zero.
+
+### Return unused credits on macOS
+
+Pause the session and use a trusted Terminal window with the same Goose
+profile. Run `goose clear402 balance` first. Resolve any pending payment
+or change refresh before cashing out.
+
+1. Run `goose clear402 cash-out` to copy the full remaining balance to the
+   Mac clipboard as Bech32m. Goose locks the credits before copying.
+2. In OakGate, choose **Scan → Paste from clipboard** and redeem once.
+   If copying fails, run the same command again. For a wallet requiring
+   the original format, run `goose clear402 cash-out --format cashuB`.
+   Both formats spend the same proofs. Changing format makes no mint call.
+3. **Wait for your wallet to confirm redemption.** Clear your clipboard,
+   then run `goose clear402 confirm-cash-out`. This removes the encrypted
+   local copy and lets you fund Goose again. Goose relies on your confirmation
+   and does not check redemption with the mint.
+
+If redemption is uncertain, leave the cash-out pending and check the wallet.
+You can reopen Goose and copy the same token until you confirm. Use this
+version of Goose while a cash-out is pending. Earlier builds cannot read
+that state. Keep clipboard history and synced devices in mind when handling
+bearer credits.
+
+Goose normalizes shared tokens to the original `cashuB` bytes before proof
+checks, payments and refresh. Existing payment and recovery records need
+no conversion. The sharing format adds a checksum and does not encrypt the token.
 
 ## Run a coding session
 

@@ -157,6 +157,8 @@ async fn clear402_two_turns_recover_payment_and_refresh() {
     assert_eq!(first["tools"][0]["function"]["name"], "read_score");
     assert!(buy(&j, &api, first.clone()).await.is_err());
     assert!(matches!(load(&j).unwrap().stage, Stage::Paying(_)));
+    assert!(sharing::cash_out(&j, false, |_| panic!()).is_err());
+    assert!(sharing::confirm(&j).is_err());
     assert_eq!(
         funded::format_balance(&load(&j).unwrap()),
         "2 Inference Credits reserved for payment"
@@ -167,6 +169,8 @@ async fn clear402_two_turns_recover_payment_and_refresh() {
     assert!(settle(&j, &api, load(&j).unwrap()).await.is_err());
     let saved = load(&j).unwrap();
     assert!(matches!(saved.stage, Stage::Refreshing(_)));
+    assert!(sharing::cash_out(&j, false, |_| panic!()).is_err());
+    assert!(sharing::confirm(&j).is_err());
     assert_eq!(saved.amount, 1);
     assert_eq!(saved.token, token(1, "change"));
     assert_eq!(
@@ -1831,4 +1835,80 @@ async fn clear402_cached_usage_rounding_and_invalid_terms() {
     assert_eq!(metered::verify(&p, t, &tok, &r).unwrap(), 10000);
     r["metering"]["cached_input_per_million"] = json!(0);
     assert!(metered::verify(&p, t, &tok, &r).is_err());
+}
+
+#[test]
+fn clear402_oakgate_sharing_vectors() {
+    // Hashes from Acorn's encoder with all three Base64 padding lengths.
+    for (n, expected) in [
+        "27cddf79dd00b889865a950badf1921cb41d049d420e31c3912dc15304eaef6e",
+        "303f28e2b63bd9d0a7126ea0ad25f7a187a9b400ad743ba77653f32a06f20637",
+        "467ee3d411115af095385394839c99dc1e96506d4cd232975d906f8e29bfc43e",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let body = cbor!({"m"=>"https://example.invalid","u"=>UNIT,"t"=>[{
+            "i"=>Cbor::Bytes(vec![0;8]),"p"=>[{"a"=>1,"s"=>format!("synthetic{}", "x".repeat(n)),
+             "c"=>Cbor::Bytes([vec![2], vec![120;32]].concat())}]
+        }]})
+        .unwrap();
+        let mut bytes = vec![];
+        ciborium::ser::into_writer(&body, &mut bytes).unwrap();
+        let original = format!(
+            "cashuB{}",
+            base64::engine::general_purpose::URL_SAFE.encode(bytes)
+        );
+        let wrapped = sharing::shared(&original).unwrap();
+        assert_eq!(hash(&wrapped), expected);
+        assert_eq!(
+            sharing::standard(&wrapped.to_uppercase()).unwrap(),
+            original
+        );
+        assert!(sharing::standard(&wrapped.replacen('c', "C", 1)).is_err());
+        assert!(sharing::standard(wrapped.get(..wrapped.len() - 1).unwrap()).is_err());
+        let (_, words, _) = bech32::decode(&wrapped).unwrap();
+        let wrong = bech32::encode("cashub", words, bech32::Variant::Bech32).unwrap();
+        assert!(sharing::standard(&wrong).is_err());
+    }
+}
+
+#[tokio::test]
+async fn clear402_cash_out_survives_failed_copy_and_blocks_spending() {
+    let dir = tempdir().unwrap();
+    let open = || Journal::at(dir.path(), |_| Ok([4; 32])).unwrap();
+    let j = open();
+    let original = bundle(100_000, "test");
+    let encoded = sharing::shared(&original).unwrap();
+    // A mixed-case prefix can look like legacy cashuB. Full proof validation must reject it.
+    assert!(deposit(&j, encoded.replacen('b', "B", 1), 100_000).is_err());
+    assert!(j.load().unwrap().is_none());
+    assert!(deposit(&j, encoded.clone(), 1).is_err());
+    deposit(&j, encoded.clone(), 100_000).unwrap();
+    assert_eq!(load(&j).unwrap().token, original);
+    assert!(sharing::confirm(&j).is_err());
+    assert!(sharing::cash_out(&j, false, |_| anyhow::bail!("clipboard failed")).is_err());
+    drop(j);
+    let j = open();
+    let server = MockServer::start().await;
+    let api = Gateway::mock(server.uri());
+    assert!(buy(&j, &api, body()).await.is_err());
+    assert!(cancel(&j, &api, load(&j).unwrap()).await.is_err());
+    assert!(server.received_requests().await.unwrap().is_empty());
+    assert!(deposit(&j, token(1, "next"), 1).is_err());
+    assert!(format_balance(&load(&j).unwrap()).contains("0 available"));
+    for (legacy, expected) in [(false, encoded), (true, original)] {
+        let amount = sharing::cash_out(&j, legacy, |s| {
+            assert_eq!(s, expected);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(amount, 100_000);
+    }
+    sharing::confirm(&j).unwrap();
+    let b = load(&j).unwrap();
+    assert!(b.token.is_empty() && b.amount == 0);
+    assert!(sharing::cash_out(&j, false, |_| panic!()).is_err());
+    deposit(&j, token(1, "next"), 1).unwrap();
+    assert!(sharing::confirm(&j).is_err());
 }

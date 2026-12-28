@@ -250,6 +250,7 @@ psl = { version = "2.1.275", optional = true }
 oi-kit-acp = { path = "../oi-kit-acp" }
 ciborium = "0.2.2"
 aes-gcm = "0.10.3"
+bech32 = "0.9.1"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 winapi = { workspace = true, features = ["accctrl", "aclapi", "fileapi", "handleapi", "jobapi2", "minwinbase", "processthreadsapi", "sddl", "securitybaseapi", "synchapi", "winbase", "winerror"] }

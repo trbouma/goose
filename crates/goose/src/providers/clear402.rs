@@ -9,6 +9,7 @@ mod metered;
 mod payments_tests;
 mod protocol;
 mod renewal;
+mod sharing;
 
 pub use funded::{balance_status, command, Action};
 

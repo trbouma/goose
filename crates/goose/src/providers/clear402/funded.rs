@@ -3,6 +3,7 @@ use super::{
     journal::{Balance, Journal, Refresh, Stage},
     metered,
     protocol::*,
+    sharing,
 };
 use crate::conversation::message::Message;
 use anyhow::{bail, ensure, Context, Result};
@@ -74,6 +75,7 @@ pub(super) fn conversation(
 }
 
 pub(super) fn deposit(j: &Journal, token: String, amount: u64) -> Result<()> {
+    let token = sharing::standard(&token)?;
     proofs(&token, amount)?;
     ensure!(
         j.load()?
@@ -108,6 +110,10 @@ pub(super) async fn buy_with_cap(
     cap: Option<u64>,
 ) -> Result<Value> {
     let mut b = load(j)?;
+    ensure!(
+        !matches!(b.stage, Stage::CashOut),
+        "Cash-out pending. Redeem the copied credits and run goose clear402 confirm-cash-out"
+    );
     ensure!(
         matches!(b.stage, Stage::Ready),
         "Clear402 payment pending. Use goose clear402 recover"
@@ -208,12 +214,13 @@ pub(super) async fn settle(j: &Journal, api: &Gateway, mut b: Balance) -> Result
                 b.token.clear();
                 b.stage = Stage::Ready;
             } else {
-                let change = paid["change_token"].as_str().context("Missing change")?;
+                let change =
+                    sharing::standard(paid["change_token"].as_str().context("Missing change")?)?;
                 ensure!(
-                    old.is_disjoint(&proofs(change, remaining)?),
+                    old.is_disjoint(&proofs(&change, remaining)?),
                     "Overlapping change proofs"
                 );
-                b.token = change.to_owned();
+                b.token = change;
                 b.stage = Stage::Refreshing(Refresh {
                     key: retry_key(),
                     started: now()?,
@@ -238,14 +245,16 @@ pub(super) async fn settle(j: &Journal, api: &Gateway, mut b: Balance) -> Result
             asset(&result, "keyset_id") && result["amount"] == b.amount,
             "Unexpected refresh receipt"
         );
-        let fresh = result["token"]
-            .as_str()
-            .context("Missing refreshed token")?;
+        let fresh = sharing::standard(
+            result["token"]
+                .as_str()
+                .context("Missing refreshed token")?,
+        )?;
         ensure!(
-            proofs(&b.token, b.amount)?.is_disjoint(&proofs(fresh, b.amount)?),
+            proofs(&b.token, b.amount)?.is_disjoint(&proofs(&fresh, b.amount)?),
             "Repeated refresh proofs"
         );
-        b.token = fresh.to_owned();
+        b.token = fresh;
         b.stage = Stage::Ready;
         j.save(&b)?;
     }
@@ -263,6 +272,8 @@ pub(super) async fn cancel(j: &Journal, api: &Gateway, mut b: Balance) -> Result
 
 pub enum Action {
     Fund(u64),
+    CashOut { legacy: bool },
+    ConfirmCashOut,
     Balance,
     Metered,
     Qwen,
@@ -274,6 +285,9 @@ pub enum Action {
 pub(super) fn format_balance(b: &Balance) -> String {
     let state = match b.stage {
         Stage::Ready => "available",
+        Stage::CashOut => {
+            "pending cash-out (0 available). Repeat goose clear402 cash-out to copy again"
+        }
         Stage::Paying(_) => "reserved for payment",
         Stage::Refreshing(_) => "reserved for change refresh",
     };
@@ -305,13 +319,28 @@ pub async fn command(action: Action) -> Result<()> {
         Action::Fund(amount) => {
             ensure!(
                 !std::io::stdin().is_terminal(),
-                "Pipe a cashuB token on standard input"
+                "Pipe a cashub1 or cashuB token on standard input"
             );
             let mut input = String::new();
-            std::io::stdin().take(8195).read_to_string(&mut input)?;
-            ensure!(input.len() < 8195, "Token too large");
-            deposit(&j, input.trim().to_owned(), amount)?;
+            std::io::stdin().take(16385).read_to_string(&mut input)?;
+            ensure!(input.len() <= 16384, "Token too large");
+            let token = input
+                .chars()
+                .filter(|c| !c.is_whitespace() && !matches!(*c, '\u{200b}' | '\u{ad}'))
+                .collect();
+            deposit(&j, token, amount)?;
             println!("Loaded {amount} Inference Credits. Settlement verifies spendability.");
+        }
+        #[cfg(target_os = "macos")]
+        Action::CashOut { legacy } => {
+            let amount = sharing::cash_out(&j, legacy, sharing::clipboard)?;
+            println!("Copied {amount} Inference Credits. Redeem once in OakGate, clear the clipboard, then run goose clear402 confirm-cash-out.");
+        }
+        #[cfg(not(target_os = "macos"))]
+        Action::CashOut { .. } => bail!("Clipboard cash-out requires macOS"),
+        Action::ConfirmCashOut => {
+            sharing::confirm(&j)?;
+            println!("Cash-out acknowledged. Local token removed.");
         }
         Action::Balance => {
             let b = load(&j)?;
@@ -331,8 +360,8 @@ pub async fn command(action: Action) -> Result<()> {
         Action::Recover => {
             let b = load(&j)?;
             ensure!(
-                !matches!(b.stage, Stage::Ready),
-                "Nothing pending. Use goose clear402 last to review the last reply"
+                matches!(b.stage, Stage::Paying(_) | Stage::Refreshing(_)),
+                "No payment pending. Use goose clear402 last to review the last reply"
             );
             settle(&j, &Gateway::new()?, b).await?;
             println!(
@@ -345,7 +374,10 @@ pub async fn command(action: Action) -> Result<()> {
         }
         Action::Last => {
             let b = load(&j)?;
-            ensure!(matches!(b.stage, Stage::Ready), "Recovery required");
+            ensure!(
+                matches!(b.stage, Stage::Ready | Stage::CashOut),
+                "Recovery required"
+            );
             let (_, mut answer) = b.last.context("No saved answer")?;
             metered::strip_context(&mut answer["choices"][0]["message"]);
             println!(

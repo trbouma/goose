@@ -33,6 +33,7 @@ pub(super) struct Refresh {
 #[derive(Serialize, Deserialize)]
 pub(super) enum Stage {
     Ready,
+    CashOut,
     Paying(Purchase),
     Refreshing(Refresh),
 }

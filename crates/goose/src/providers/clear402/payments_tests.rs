@@ -43,9 +43,9 @@ fn quote() -> String {
 }
 fn terms() -> Value {
     json!({
-        "model": MODEL, "mint": MINT, "unit": UNIT, "keyset": KEYSET,
+        "provider":"openrouter", "model": MODEL, "mint": MINT, "unit": UNIT, "keyset": KEYSET,
         "route_id": ROUTE, "price": 1, "paid_stub": false, "preview": false,
-        "coding": {"version": 1, "tools": true, "early_reply": false, "stream": false},
+        "coding": {"max_tokens":4096,"version": 1, "tools": true, "early_reply": false, "stream": false},
         "challenge": quote(), "change": {"quote": "a".repeat(64), "max_tender": 1000}
     })
 }
@@ -94,6 +94,10 @@ fn reply(t: &str) -> Value {
 fn respond(req: &Request) -> ResponseTemplate {
     let ok = ResponseTemplate::new(200);
     match req.url.path() {
+        "/v1/models" if req.url.query().is_none() => {
+            ok.set_body_json(json!({"data":[{"id":MODEL,"clear402":[terms()]}]}))
+        }
+        "/v1/models" => ok.set_body_json(json!({"data":[]})),
         "/api/terms" => ok.set_body_json(terms()),
         "/info" => ok.set_body_json(json!({"funding_credits": [{
             "mint": MINT, "unit": UNIT, "keyset_id": KEYSET,
@@ -295,7 +299,10 @@ async fn clear402_cancel_requires_bound_receipt() {
         hash(&p.key),
         hash(&t)
     ));
-    b.stage = Stage::Paying(p);
+    // A journal from before discovery has no saved fixed terms.
+    let mut legacy = serde_json::to_value(p).unwrap();
+    legacy.as_object_mut().unwrap().remove("fixed");
+    b.stage = Stage::Paying(serde_json::from_value(legacy).unwrap());
     j.save(&b).unwrap();
     assert!(cancel(&j, &api, b).await.is_err());
     server.reset().await;
@@ -313,7 +320,10 @@ async fn clear402_cancel_requires_bound_receipt() {
 #[tokio::test]
 #[ignore = "Explicit network opt-in. Only sends an unpaid example."]
 async fn clear402_public_tool_challenge() {
-    let p = Gateway::new().unwrap().preflight(body(), 2).await.unwrap();
+    let mut request = body();
+    request["max_tokens"] = json!(16384);
+    let p = Gateway::new().unwrap().preflight(request, 2).await.unwrap();
+    assert_eq!(p.body["max_tokens"], 4096);
     assert!(p.quote.is_some());
 }
 
@@ -565,6 +575,7 @@ fn mock_pricing(
     }
     let ok = ResponseTemplate::new(200);
     match req.url.path() {
+        "/v1/models" if req.url.query().is_none()=>ok.set_body_json(json!({"data":[]})),
         "/v1/models" => {
             assert_eq!(req.url.query(), Some("operation=metered-coding"));
             if qwen {ok.set_body_json(json!({"data":[offer(),rates]}))}else{ok.set_body_json(json!({"data":[rates]}))}
@@ -617,6 +628,7 @@ fn mock_pricing(
                 key: req.headers["Idempotency-Key"].to_str().unwrap().into(),
                 quote: Some(quote.into()),
                 metering: None,
+                fixed: None,
                 source_fingerprint: None,
             };
             let first = token_in == token(4, "original");
@@ -765,21 +777,15 @@ async fn clear402_metered_guards_and_cancel() {
 #[tokio::test]
 #[ignore = "Explicit opt-in for a public unpaid coding quote"]
 async fn clear402_public_metered_challenge() {
-    let p = Gateway::new()
-        .unwrap()
-        .metered_preflight(deepseek(), 100000, 10000)
-        .await
-        .unwrap();
+    let api = Gateway::new().unwrap();
+    let mut request = body();
+    request["model"] = json!(metered::QWEN);
+    request["max_tokens"] = json!(32768);
+    let p = api.prepare(request, 100000, Some(10000)).await.unwrap();
     let terms = p.metering.unwrap();
-    assert_eq!(terms["prompt_overhead"], 256);
-    if terms["metering_mode"] == metered::PASS_THROUGH {
-        assert_eq!(terms["max_tokens"], terms["output_limit"]);
-    } else {
-        assert!(
-            terms["max_tokens"].as_u64().unwrap() + terms["input_bound"].as_u64().unwrap() <= 10000
-        );
-    }
     assert_eq!(terms["max_charge"], 10000);
+    assert_eq!(p.body["max_tokens"], terms["output_limit"]);
+    assert!(terms["max_tokens"].as_u64().unwrap() <= terms["output_limit"].as_u64().unwrap());
 }
 
 #[tokio::test]
@@ -1469,7 +1475,7 @@ async fn clear402_one_credit_per_input_and_output_token() {
         .respond_with(|req: &Request| priced_reply(req, false, Some((1000000, 1000000))))
         .mount(&server)
         .await;
-    api.probe_metered(deepseek()).await.unwrap();
+    api.probe(deepseek()).await.unwrap();
     let offer = api.metered_offer().await.unwrap();
     let full = api
         .metered_preflight(deepseek(), 100000, 10000)
@@ -1677,7 +1683,7 @@ async fn clear402_qwen_selects_only_matching_offer_and_recovers_original_route()
         &[tool()],
     )
     .unwrap();
-    api.probe_metered(b.clone()).await.unwrap();
+    api.probe(b.clone()).await.unwrap();
     let mut bad = api.offer_for(metered::QWEN_ROUTE).await.unwrap();
     bad["output_per_million"] = json!(400000);
     bad["input_per_million"] = json!(100000);
@@ -1775,7 +1781,7 @@ async fn clear402_qwen_dynamic_pricing_recovery_and_change() {
                 .await
                 .unwrap()
                 .iter()
-                .filter(|r| r.url.path() == "/v1/models")
+                .filter(|r| r.url.path() == "/v1/models" && r.url.query().is_some())
                 .count(),
             1
         );
@@ -1911,4 +1917,67 @@ async fn clear402_cash_out_survives_failed_copy_and_blocks_spending() {
     assert!(sharing::cash_out(&j, false, |_| panic!()).is_err());
     deposit(&j, token(1, "next"), 1).unwrap();
     assert!(sharing::confirm(&j).is_err());
+}
+
+#[tokio::test]
+async fn clear402_discovered_fixed_route_clamps_and_replays_without_catalog() {
+    let server = MockServer::start().await;
+    let api = Gateway::mock(server.uri());
+    let mut t = terms();
+    t["model"] = json!("openrouter://example/new-coder");
+    t["route_id"] = json!("new-coder");
+    t["coding"]["max_tokens"] = json!(3072);
+    let mut request = body();
+    request["model"] = t["model"].clone();
+    request["max_completion_tokens"] = json!(16384);
+    Mock::given(any())
+        .respond_with(move |r: &Request| match r.url.path() {
+            "/v1/models" if r.url.query().is_none() => ResponseTemplate::new(200)
+                .set_body_json(json!({"data":[{"id":t["model"],"clear402":[t]}]})),
+            "/api/terms" => ResponseTemplate::new(200).set_body_json(t.clone()),
+            _ => respond(r),
+        })
+        .mount(&server)
+        .await;
+    let p = api.prepare(request, 1, None).await.unwrap();
+    assert_eq!(p.body["max_completion_tokens"], 3072);
+    server.reset().await;
+    Mock::given(any())
+        .respond_with(respond)
+        .mount(&server)
+        .await;
+    api.purchase(&p, &token(1, "test")).await.unwrap();
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].url.query(), Some("route=new-coder"));
+}
+
+#[test]
+fn clear402_coding_filters_capabilities_and_binds_new_metered_routes() {
+    let mut m = offer();
+    m["model"] = json!("openrouter://example/other");
+    m["provider"] = json!("openrouter");
+    m["route_id"] = json!("another-coder");
+    m["input_per_million"] = json!(1000000);
+    m["output_per_million"] = json!(1000000);
+    m["max_charge_limit"] = json!(5000);
+    m["output_limit"] = json!(6144);
+    m.as_object_mut().unwrap().remove("rate_version");
+    m["rate_version"] = json!(hash(&metered::wire(&json!([m]))));
+    let mut text = terms();
+    text["coding"]["tools"] = json!(false);
+    let f = json!({"data":[{"id":MODEL,"clear402":[text,terms()]}]});
+    let offers = discovery::catalog(&f, &json!({"data":[m]})).unwrap();
+    assert_eq!(offers.len(), 2);
+    assert_eq!(offers[1]["output_limit"], 6144);
+    assert!(discovery::catalog(&f, &json!({"data":[m,m]})).is_err());
+    m["output_limit"] = json!(8192);
+    assert!(metered::validate_offer(&m).is_err());
+    let mut bad = terms();
+    bad["route_id"] = json!("unsafe&route=other");
+    assert!(discovery::route(&bad).is_err());
+    assert!(discovery::check_shape(&body(), &json!({"max_tools":0})).is_err());
+    let mut short = json!({"max_tokens":120});
+    discovery::clamp(&mut short, 4096).unwrap();
+    assert_eq!(short["max_tokens"], 120);
 }

@@ -831,6 +831,8 @@ enum RecipeCommand {
 
 #[derive(Subcommand)]
 enum Clear402Command {
+    /// List compatible coding offers, rates and output limits without spending
+    Models,
     /// Inspect the DeepSeek metered coding offer without opening the journal
     Metered,
     /// Inspect the OpenRouter Qwen3 Coder offer without opening the journal
@@ -2900,6 +2902,7 @@ pub async fn cli() -> anyhow::Result<()> {
             use goose::providers::clear402::{command, Action};
             command(match action {
                 Clear402Command::Fund { amount } => Action::Fund(amount),
+                Clear402Command::Models => Action::Models,
                 Clear402Command::Metered => Action::Metered,
                 Clear402Command::Qwen => Action::Qwen,
                 Clear402Command::CashOut { format } => Action::CashOut {

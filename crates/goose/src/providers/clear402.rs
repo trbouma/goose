@@ -1,5 +1,6 @@
 //! Clear402 discovery and explicitly funded coding turns. A model ID can have several per-call offers.
 //! Never map those prices into Goose's USD-per-token fields.
+mod discovery;
 mod funded;
 mod gateway;
 mod inspections;
@@ -147,6 +148,7 @@ pub async fn rates() -> Result<Vec<Rate>> {
     fetch(MODELS).await
 }
 
+#[cfg(test)]
 fn model_ids(rates: Vec<Rate>) -> Vec<String> {
     let mut ids: Vec<_> = rates
         .into_iter()
@@ -165,12 +167,7 @@ pub(super) async fn check_offer(model: &str) -> Result<()> {
         &[],
     )?;
     let api = gateway::Gateway::new()?;
-    if matches!(model, metered::MODEL | metered::QWEN) {
-        api.probe_metered(body).await?;
-    } else {
-        api.preflight(body, 1).await?;
-    }
-    Ok(())
+    api.probe(body).await
 }
 
 pub struct Clear402Provider;
@@ -206,9 +203,14 @@ impl Provider for Clear402Provider {
     }
 
     async fn fetch_supported_models(&self) -> Result<Vec<String>, ProviderError> {
-        rates()
+        async { gateway::Gateway::new()?.models().await }
             .await
-            .map(model_ids)
+            .map(|offers| {
+                offers
+                    .into_iter()
+                    .filter_map(|o| o["model"].as_str().map(str::to_owned))
+                    .collect()
+            })
             .map_err(|e| ProviderError::RequestFailed(e.to_string()))
     }
 

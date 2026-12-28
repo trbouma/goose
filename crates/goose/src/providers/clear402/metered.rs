@@ -1,6 +1,6 @@
 use super::{
     journal::Purchase,
-    protocol::{asset, hash, retry_key},
+    protocol::{hash, retry_key},
 };
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
@@ -12,34 +12,34 @@ pub(super) const MODEL: &str = "numes-btc://deepseek/deepseek-v4.1-flash-1017";
 pub(super) const ROUTE: &str = "metered-numes-deepseek-1017-coding";
 pub(super) const QWEN: &str = "openrouter://qwen/qwen3-coder";
 pub(super) const QWEN_ROUTE: &str = "metered-openrouter-qwen3-coder";
-pub(super) const QWEN_CHAT: &str = "/v1/chat/completions?route=metered-openrouter-qwen3-coder";
-pub(super) const QWEN_CANCEL: &str = "/v1/payments/cancel?route=metered-openrouter-qwen3-coder";
-
-pub(super) fn route(model: &Value) -> Result<&'static str> {
-    match model.as_str() {
-        Some(MODEL) => Ok(ROUTE),
-        Some(QWEN) => Ok(QWEN_ROUTE),
-        _ => anyhow::bail!("Unsupported metered coding model"),
-    }
-}
-
-pub(super) fn saved_path(p: &Purchase, cancel: bool) -> Result<&'static str> {
-    let id = route(&p.body["model"])?;
+pub(super) fn saved_path(p: &Purchase, cancel: bool) -> Result<String> {
     let t = p.metering.as_ref().context("Missing metered terms")?;
+    let id = super::discovery::route(t)?;
     ensure!(
-        t["route_id"] == id && t["model"] == p.body["model"],
+        t["model"] == p.body["model"] && pinned(t),
         "Mismatched saved coding route"
     );
-    Ok(match (id == QWEN_ROUTE, cancel) {
-        (true, true) => QWEN_CANCEL,
-        (true, false) => QWEN_CHAT,
-        (false, true) => CANCEL,
-        (false, false) => CHAT,
-    })
+    let path = if cancel {
+        "payments/cancel"
+    } else {
+        "chat/completions"
+    };
+    Ok(format!("/v1/{path}?route={id}"))
 }
 
-pub(super) const CHAT: &str = "/v1/chat/completions?route=metered-numes-deepseek-1017-coding";
-pub(super) const CANCEL: &str = "/v1/payments/cancel?route=metered-numes-deepseek-1017-coding";
+fn pinned(o: &Value) -> bool {
+    match o["model"].as_str() {
+        Some(MODEL) => o["route_id"] == ROUTE && o["provider"] == "numes-btc",
+        Some(QWEN) => o["route_id"] == QWEN_ROUTE && o["provider"] == "openrouter",
+        Some(model) => {
+            model != super::protocol::MODEL
+                && o["route_id"] != ROUTE
+                && o["route_id"] != QWEN_ROUTE
+                && o["route_id"] != super::protocol::ROUTE
+        }
+        None => false,
+    }
+}
 
 // Clear402 binds requests with Python json.dumps(sort_keys=True), including
 // ASCII escaping and separator spaces. The compact input bound uses raw UTF-8.
@@ -127,7 +127,7 @@ fn output_limit(offer: &Value) -> Result<u64> {
         .as_u64()
         .context("Missing coding output limit")?;
     ensure!(
-        matches!(limit, 1024 | 4096 | 8192 | 16384)
+        (1..=16384).contains(&limit)
             && offer["coding"]
                 .get("max_tokens")
                 .is_none_or(|n| n.as_u64() == Some(limit)),
@@ -148,10 +148,7 @@ fn requested_output(body: &Value, offer: &Value) -> Result<u64> {
 
 pub(super) fn context_limits(offer: &Value) -> (usize, usize) {
     let caps = &offer["coding"];
-    if (caps["sealed_tool_context"] == true || offer["model"] == QWEN)
-        && caps["max_chars"] == 262144
-        && caps["max_bytes"] == 393216
-    {
+    if caps["max_chars"] == 262144 && caps["max_bytes"] == 393216 {
         (262144, 384 * 1024)
     } else {
         (65536, 96 * 1024)
@@ -273,25 +270,19 @@ pub(super) fn output_budget(offer: &Value, cap: u64, bound: u64) -> Result<u64> 
 pub(super) fn validate_offer(o: &Value) -> Result<()> {
     let rate = rates(o)?;
     output_limit(o)?;
-    let coding = &o["coding"];
+    super::discovery::coding(o)?;
     ensure!(
-        o["route_id"] == route(&o["model"])?
-            && ((o["model"] == MODEL && o["provider"] == "numes-btc")
-                || (o["model"] == QWEN
-                    && o["provider"] == "openrouter"
-                    && (rate.cached.is_some() || (rate.input, rate.output) == (MILLION, MILLION))
-                    && o["max_charge_limit"] == 10000
-                    && o["max_tender"] == 100000
+        pinned(o)
+            && o.get("price").is_none()
+            && (o["model"] == MODEL
+                || ((rate.cached.is_some() || (rate.input, rate.output) == (MILLION, MILLION))
+                    && o["max_charge_limit"].as_u64().is_some_and(|n| n > 0)
+                    && o["max_tender"].as_u64().is_some_and(|n| n > 0)
                     && o.get("response_model").is_none()
-                    && coding["sealed_tool_context"] != true))
-            && asset(o, "keyset")
+                    && o["coding"]["sealed_tool_context"] != true))
             && o["denominator"] == 1000000
             && o["rounding"] == "ceil_total"
-            && o["prompt_overhead"] == 256
-            && coding["version"] == 1
-            && coding["tools"] == true
-            && coding["stream"] == false
-            && coding["early_reply"] == false,
+            && o["prompt_overhead"] == 256,
         "Unexpected metered coding offer or rates"
     );
     let mut unsigned = o.clone();
@@ -307,7 +298,10 @@ pub(super) fn validate_offer(o: &Value) -> Result<()> {
 }
 pub(super) fn input_bound(body: &Value) -> Result<u64> {
     ensure!(
-        route(&body["model"]).is_ok() && body.get("max_charge").is_none(),
+        body["model"]
+            .as_str()
+            .is_some_and(super::discovery::valid_model)
+            && body.get("max_charge").is_none(),
         "Invalid coding request"
     );
     Ok(body.to_string().len() as u64 + 256)
@@ -362,6 +356,7 @@ pub(super) fn purchase(
         key: retry_key(),
         quote: Some(quote.to_owned()),
         metering: Some(expected),
+        fixed: None,
         source_fingerprint: None,
     })
 }
@@ -381,7 +376,8 @@ pub(super) fn verify(p: &Purchase, t: &Value, token: &str, r: &Value) -> Result<
         r["metering"] == *t
             && r["model"] == p.body["model"]
             && t["model"] == r["model"]
-            && t["route_id"] == route(&r["model"])?
+            && pinned(t)
+            && super::discovery::route(t).is_ok()
             && r["id"] == completion_id(p, token)?,
         "Mismatched metered receipt"
     );

@@ -2,21 +2,29 @@
 
 Use the CLI built from this fork. Ordinary Goose providers and API-key
 configuration stay available. Clear402 is hidden unless you opt in.
-Choose [metered DeepSeek via Numes BTC](#metered-deepseek-coding) or
-**Mistral Small 3.2 24B through OpenRouter** on the
-`inference-mistral` offer at **one Clear Brazil Inference Credit per call**.
+## Discover coding models for free
 
-## Discover offers for free
+Run `goose clear402 models` to see compatible Inference Credit offers.
+For each model, check the route, tool support, output limit and price.
+Mistral Small offers fixed-price coding, while Qwen3 Coder offers metered
+coding. A text-only offer for the same model does not qualify.
 
-```sh
-goose clear402-rates
-goose clear402-rates --json
-```
+Goose reads the fixed and metered coding catalogues before each new
+purchase. It checks the Clear Brazil mint, unit and keyset and requires
+non-streaming tool support. A fixed price is in credits per call.
+Metered rates are credits per million uncached input, cached input and
+output tokens. Set `GOOSE_CLEAR402_MAX_CHARGE` for metered purchases
+or fixed offers above one credit. The local ceiling is 10,000 credits.
+A smaller requested output limit takes precedence over the advertised maximum.
+Standard mode can reduce output further to fit the budget.
 
-Neither command opens the payment journal. Set
-`GOOSE_CLEAR402_DISCOVERY=1` to register the provider. Discovery alone
-cannot spend. The Clear402 configuration check sends an unpaid sample
-and expects a matching HTTP 402 challenge.
+The setup check requests an unpaid HTTP 402 challenge. Recovery and
+cancellation use the saved route and terms even after a catalogue change.
+Set `GOOSE_CLEAR402_DISCOVERY=1` to register the provider. Discovery
+does not open the payment journal or authorize spending.
+
+For the broader fixed-price inventory use `goose clear402-rates` or
+`goose clear402-rates --json`, including offers without coding support.
 
 ## Reading an offer
 
@@ -137,6 +145,8 @@ The existing `goose clear402 metered` command still checks DeepSeek.
 
 ## Metered DeepSeek coding
 
+Historical example. Check the active coding catalogue before use.
+
 Run `goose clear402 metered` to inspect the live coding offer without opening
 your balance or buying inference. The same DeepSeek model may appear in
 `clear402-rates` at a fixed price for chat. Goose uses only
@@ -172,7 +182,7 @@ before choosing a spending limit.
 At one credit per token, a 10,000-credit ceiling leaves 5,648 serialized
 input bytes after allowing 256 for overhead and 4,096 for output.
 Longer inputs reduce the reply budget. Goose accepts output limits of
-1,024, 4,096, 8,192 and 16,384 tokens. Include
+up to 16,384 tokens. Include
 tools and history when sizing the ceiling. The setup check only requests
 an unpaid quote. It never raises your spending limit.
 

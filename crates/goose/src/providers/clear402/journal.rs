@@ -19,6 +19,9 @@ pub(super) struct Purchase {
     pub quote: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metering: Option<Value>,
+    // Absent on older fixed purchases, which always used inference-mistral at one credit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fixed: Option<(String, u64)>,
     // Local duplicate guard only. The quoted body is always replayed verbatim.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_fingerprint: Option<String>,
@@ -34,7 +37,7 @@ pub(super) struct Refresh {
 pub(super) enum Stage {
     Ready,
     CashOut,
-    Paying(Purchase),
+    Paying(Box<Purchase>),
     Refreshing(Refresh),
 }
 

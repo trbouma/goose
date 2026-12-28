@@ -1,12 +1,19 @@
-use super::{journal::Purchase, metered, protocol::*};
+use super::{discovery, journal::Purchase, metered, protocol::*};
 use anyhow::{anyhow, ensure, Result};
 use reqwest::{header::HeaderValue, Client, RequestBuilder};
 use serde_json::{json, Value};
 use std::time::Duration;
 
 const CODING_TIMEOUT: Duration = Duration::from_secs(270);
-const CHAT: &str = "/v1/chat/completions?route=inference-mistral";
-const CANCEL: &str = "/v1/payments/cancel?route=inference-mistral";
+fn fixed_terms(p: &Purchase) -> Result<(&str, u64)> {
+    if let Some((route, price)) = &p.fixed {
+        discovery::route(&json!({"route_id":route}))?;
+        Ok((route, *price))
+    } else {
+        ensure!(p.body["model"] == MODEL, "Missing saved fixed terms");
+        Ok((ROUTE, 1))
+    }
+}
 
 pub(super) struct Gateway {
     origin: String,
@@ -176,22 +183,65 @@ impl Gateway {
         Ok(offer.clone())
     }
 
-    // Unpaid configuration check only. The probe must cover the prompt overhead.
-    pub async fn probe_metered(&self, body: Value) -> Result<()> {
-        let offer = self.offer_for(metered::route(&body["model"])?).await?;
-        let amount = offer["max_tender"].as_u64().unwrap_or_default().min(1000);
-        self.quote_metered(offer, body, amount, amount).await?;
+    pub async fn models(&self) -> Result<Vec<Value>> {
+        let (fixed, metered) = tokio::try_join!(
+            receive(self.client.get(format!("{}/v1/models", self.origin))),
+            receive(self.client.get(format!(
+                "{}/v1/models?operation=metered-coding",
+                self.origin
+            )))
+        )?;
+        discovery::catalog(&fixed, &metered)
+    }
+
+    async fn select(&self, body: &Value) -> Result<Value> {
+        self.models()
+            .await?
+            .into_iter()
+            .find(|o| o["model"] == body["model"])
+            .ok_or_else(|| {
+                anyhow!("No compatible Inference Credit coding offer. Check goose clear402 models")
+            })
+    }
+
+    pub async fn probe(&self, body: Value) -> Result<()> {
+        let o = self.select(&body).await?;
+        if let Some(price) = o["price"].as_u64() {
+            self.quote_fixed(o, body, price).await?;
+        } else {
+            let amount = o["max_tender"].as_u64().unwrap_or_default().min(1000);
+            self.quote_metered(o, body, amount, amount).await?;
+        }
         Ok(())
     }
 
+    pub async fn prepare(&self, body: Value, amount: u64, cap: Option<u64>) -> Result<Purchase> {
+        let ceiling = cap.filter(|n| (1..=MAX_TURN_CHARGE).contains(n));
+        let missing = "Set GOOSE_CLEAR402_MAX_CHARGE to 1–10,000 credits per metered turn";
+        if matches!(body["model"].as_str(), Some(metered::MODEL | metered::QWEN)) {
+            ensure!(ceiling.is_some(), "{missing}");
+        }
+        let o = self.select(&body).await?;
+        if let Some(price) = o["price"].as_u64() {
+            ensure!(
+                price <= ceiling.unwrap_or(1),
+                "Fixed price exceeds the authorized per-call limit"
+            );
+            self.quote_fixed(o, body, amount).await
+        } else {
+            self.quote_metered(o, body, amount, ceiling.ok_or_else(|| anyhow!(missing))?)
+                .await
+        }
+    }
+
+    #[cfg(test)]
+    pub async fn preflight(&self, body: Value, amount: u64) -> Result<Purchase> {
+        self.prepare(body, amount, None).await
+    }
+
+    #[cfg(test)]
     pub async fn metered_preflight(&self, body: Value, amount: u64, cap: u64) -> Result<Purchase> {
-        self.quote_metered(
-            self.offer_for(metered::route(&body["model"])?).await?,
-            body,
-            amount,
-            cap,
-        )
-        .await
+        self.prepare(body, amount, Some(cap)).await
     }
 
     async fn quote_metered(
@@ -216,7 +266,15 @@ impl Gateway {
                 metered::strip_context(message);
             }
         }
-        let cap = cap.min(amount);
+        discovery::clamp(
+            &mut body,
+            offer["output_limit"].as_u64().unwrap_or_default(),
+        )?;
+        let cap = cap.min(amount).min(
+            offer["max_charge_limit"]
+                .as_u64()
+                .unwrap_or(MAX_TURN_CHARGE),
+        );
         ensure!(
             offer["max_tender"].as_u64().is_some_and(|v| v >= amount),
             "Metered allowance too large"
@@ -231,6 +289,7 @@ impl Gateway {
                 "Too many coding messages. Start a fresh session. No payment submitted"
             );
         }
+        discovery::check_shape(&body, &offer["coding"])?;
         let bound = if pass {
             ensure!(
                 body["model"] == offer["model"]
@@ -254,13 +313,9 @@ impl Gateway {
             "Metered coding context too large"
         );
         let mut quote = coding_request(self.client.post(format!(
-            "{}{}",
+            "{}/v1/chat/completions?route={}",
             self.origin,
-            if body["model"] == metered::QWEN {
-                metered::QWEN_CHAT
-            } else {
-                metered::CHAT
-            }
+            discovery::route(&offer)?
         )));
         if pass {
             quote = quote.header(metered::MODE_HEADER, metered::PASS_THROUGH);
@@ -284,32 +339,44 @@ impl Gateway {
         metered::purchase(body, &offer, q, bound, cap)
     }
 
-    pub async fn preflight(&self, body: Value, amount: u64) -> Result<Purchase> {
+    async fn quote_fixed(&self, offer: Value, mut body: Value, amount: u64) -> Result<Purchase> {
+        let route = discovery::route(&offer)?;
+        let price = discovery::fixed(&offer)?;
+        ensure!(amount >= price, "Insufficient Inference Credits");
         let t = receive(
             self.client
-                .get(format!("{}/api/terms?route={ROUTE}", self.origin)),
+                .get(format!("{}/api/terms?route={route}", self.origin)),
         )
         .await?;
-        let coding = &t["coding"];
         ensure!(
-            t["route_id"] == ROUTE
-                && t["model"] == MODEL
-                && t["price"] == 1
-                && t["paid_stub"] == false
+            discovery::fixed(&t)? == price
                 && t["preview"] == false
-                && asset(&t, "keyset")
-                && coding["version"] == 1
-                && coding["tools"] == true
-                && coding["stream"] == false
-                && coding["early_reply"] == false,
+                && ["route_id", "model", "provider", "coding", "change"]
+                    .iter()
+                    .all(|k| t[*k] == offer[*k]),
             "Clear402 coding offer unavailable or changed"
+        );
+        discovery::clamp(
+            &mut body,
+            t["coding"]["max_tokens"].as_u64().unwrap_or_default(),
+        )?;
+        if let Some(turns) = body["messages"].as_array_mut() {
+            for turn in turns {
+                metered::strip_context(turn);
+            }
+        }
+        discovery::check_shape(&body, &t["coding"])?;
+        let encoded = body.to_string();
+        ensure!(
+            encoded.chars().count() <= 65536 && encoded.len() < 96 * 1024,
+            "Clear402 coding context too large"
         );
         let mut check = self
             .client
-            .post(format!("{}{CHAT}", self.origin))
+            .post(format!("{}/v1/chat/completions?route={route}", self.origin))
             .json(&body);
         let mut quote = None;
-        if amount > 1 {
+        if amount > price {
             let q = t["change"]["quote"].as_str().unwrap_or_default();
             ensure!(
                 q.len() == 64
@@ -345,12 +412,13 @@ impl Gateway {
             headers.next().is_none() && t["challenge"] == q,
             "Conflicting payment challenge"
         );
-        challenge(q, 1)?;
+        challenge(q, price)?;
         Ok(Purchase {
             body,
             key: retry_key(),
             quote,
             metering: None,
+            fixed: Some((route.to_owned(), price)),
             source_fingerprint: None,
         })
     }
@@ -362,7 +430,7 @@ impl Gateway {
             .header("X-Cashu", private(token)?)
             .header("Idempotency-Key", private(&p.key)?);
         // Replay the saved purchase mode even if the process policy changed.
-        if matches!(path, metered::CHAT | metered::QWEN_CHAT)
+        if path.starts_with("/v1/chat/completions?route=")
             && p.metering
                 .as_ref()
                 .is_some_and(|t| t["metering_mode"] == metered::PASS_THROUGH)
@@ -382,19 +450,12 @@ impl Gateway {
         Ok(request)
     }
     pub async fn purchase(&self, p: &Purchase, token: &str) -> Result<Value> {
-        receive(
-            coding_request(self.payment(
-                if p.metering.is_some() {
-                    metered::saved_path(p, false)?
-                } else {
-                    CHAT
-                },
-                p,
-                token,
-            )?)
-            .json(&p.body),
-        )
-        .await
+        let path = if p.metering.is_some() {
+            metered::saved_path(p, false)?
+        } else {
+            format!("/v1/chat/completions?route={}", fixed_terms(p)?.0)
+        };
+        receive(coding_request(self.payment(&path, p, token)?).json(&p.body)).await
     }
     pub async fn refresh(&self, key: &str, token: &str) -> Result<Value> {
         receive(
@@ -407,9 +468,14 @@ impl Gateway {
     }
     pub async fn cancel(&self, p: &Purchase, token: &str) -> Result<()> {
         let request = if p.metering.is_some() {
-            self.payment(metered::saved_path(p, true)?, p, token)?
+            self.payment(&metered::saved_path(p, true)?, p, token)?
         } else {
-            self.payment(CANCEL, p, token)?.json(&json!({}))
+            self.payment(
+                &format!("/v1/payments/cancel?route={}", fixed_terms(p)?.0),
+                p,
+                token,
+            )?
+            .json(&json!({}))
         };
         let receipt = receive(request).await?;
         let a = hash(&p.key);
@@ -420,9 +486,12 @@ impl Gateway {
                 format!(r#"["cancel-metered-v1", "{a}", "{b}", "{q}"]"#)
             }
             Some(q) => format!(r#"["cancel-v1", "{a}", "{b}", "{q}"]"#),
-            None => format!(
-                r#"["cancel-exact-v1", "{a}", "{b}", "{ROUTE}", "{MINT}", "{UNIT}", "{KEYSET}", 1]"#
-            ),
+            None => {
+                let (route, price) = fixed_terms(p)?;
+                format!(
+                    r#"["cancel-exact-v1", "{a}", "{b}", "{route}", "{MINT}", "{UNIT}", "{KEYSET}", {price}]"#
+                )
+            }
         };
         ensure!(
             receipt["status"] == "cancelled"

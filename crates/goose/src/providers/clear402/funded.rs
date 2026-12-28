@@ -26,11 +26,8 @@ pub(super) fn conversation(
     tools: &[Tool],
 ) -> Result<Value> {
     ensure!(
-        matches!(
-            model.model_name.as_str(),
-            MODEL | metered::MODEL | metered::QWEN
-        ),
-        "Choose Clear402 Mistral Small, metered DeepSeek 1017 or Qwen3 Coder"
+        super::discovery::valid_model(&model.model_name) && !messages.is_empty(),
+        "Invalid Clear402 model or empty conversation"
     );
     let mut config = model.clone();
     config.request_params = None;
@@ -126,24 +123,16 @@ pub(super) async fn buy_with_cap(
         "This turn already settled. Inspect goose clear402 last before continuing"
     );
     proofs(&b.token, b.amount)?;
-    let purchase = if metered::route(&body["model"]).is_ok() {
-        let cap = cap
-            .filter(|n| (1..=MAX_TURN_CHARGE).contains(n))
-            .context("Set GOOSE_CLEAR402_MAX_CHARGE to 1–10,000 credits per metered turn")?;
-        let mut purchase = api.metered_preflight(body, b.amount, cap).await?;
-        let submitted = fingerprint(&metered::payload(&purchase.body)?);
-        if submitted != source {
-            ensure!(
-                !b.last.as_ref().is_some_and(|(id, _)| *id == submitted),
-                "This turn already settled. Inspect goose clear402 last before continuing"
-            );
-            purchase.source_fingerprint = Some(source);
-        }
-        purchase
-    } else {
-        api.preflight(body, b.amount).await?
-    };
-    b.stage = Stage::Paying(purchase);
+    let mut purchase = api.prepare(body, b.amount, cap).await?;
+    let submitted = fingerprint(&metered::payload(&purchase.body)?);
+    if submitted != source {
+        ensure!(
+            !b.last.as_ref().is_some_and(|(id, _)| *id == submitted),
+            "This turn already settled. Inspect goose clear402 last before continuing"
+        );
+        purchase.source_fingerprint = Some(source);
+    }
+    b.stage = Stage::Paying(Box::new(purchase));
     j.save(&b)?;
     settle(j, api, b).await
 }
@@ -159,10 +148,10 @@ pub(super) async fn settle(j: &Journal, api: &Gateway, mut b: Balance) -> Result
         } else {
             let expected = format!("chatcmpl-{:.32}", hash(&format!("completion:{}", b.token)));
             ensure!(
-                response["id"] == expected && response["model"] == MODEL,
+                response["id"] == expected && response["model"] == p.body["model"],
                 "Mismatched completion"
             );
-            1
+            p.fixed.as_ref().map_or(1, |(_, price)| *price)
         };
         ensure!(
             response["object"] == "chat.completion" && response.get("ticket").is_none(),
@@ -275,6 +264,7 @@ pub enum Action {
     CashOut { legacy: bool },
     ConfirmCashOut,
     Balance,
+    Models,
     Metered,
     Qwen,
     Recover,
@@ -303,6 +293,13 @@ pub fn balance_status() -> Result<String> {
 
 pub async fn command(action: Action) -> Result<()> {
     use std::io::{IsTerminal, Read};
+    if matches!(action, Action::Models) {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&Gateway::new()?.models().await?)?
+        );
+        return Ok(());
+    }
     if matches!(action, Action::Metered | Action::Qwen) {
         let api = Gateway::new()?;
         let offer = if matches!(action, Action::Qwen) {
@@ -315,7 +312,7 @@ pub async fn command(action: Action) -> Result<()> {
     }
     let j = Journal::open(matches!(action, Action::Fund(_)))?;
     match action {
-        Action::Metered | Action::Qwen => unreachable!(),
+        Action::Models | Action::Metered | Action::Qwen => unreachable!(),
         Action::Fund(amount) => {
             ensure!(
                 !std::io::stdin().is_terminal(),

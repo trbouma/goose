@@ -445,3 +445,22 @@ The model provider receives the code and tool results you include.
 
 [Clear402 model discovery](https://trbouma.github.io/clear402/api-reference/models/)
 · [Funded Software Development](https://trbouma.github.io/clear402/milestone-018/)
+
+### Local coding with Boumster
+
+From a small project directory, run `/path/to/goose/scripts/clear402-local.sh`
+with this fork's CLI on PATH or set `GOOSE_BIN` to its absolute path. This
+starts an interactive session using your existing Clear402 allowance.
+The model runs on Boumster through Clear402. Prompts and tool results leave
+your computer. Review tool requests before approving them.
+
+Goose discovers `qwen3:8b` in the metered coding catalog. The profile
+uses standard mode and caps each call at 1,024 Inference Credits and
+2,048 output tokens. At 500,000 credits per million output tokens, a
+101-token reply costs 51 credits. Input and cached input are free.
+One task can take several paid calls. Use `/balance` to check remaining funds.
+
+The compact recipe leaves room for tools in the 8,192-token context.
+Ask for focused edits and short tool results. Start a fresh session with
+a short handoff if the gateway declines a large request before payment.
+For pending payments use the existing recovery commands before retrying.

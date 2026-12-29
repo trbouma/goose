@@ -1,0 +1,11 @@
+version: 1.0.0
+title: Boumster Qwen3 8B
+description: Focused coding with a small tool set on Clear402
+instructions: Keep replies brief. Read only relevant lines before editing. Use relative paths. Never invent tool results.
+extensions:
+  - type: builtin
+    name: developer
+    available_tools: [shell, edit, write]
+  - type: platform
+    name: analyze
+    available_tools: [none]

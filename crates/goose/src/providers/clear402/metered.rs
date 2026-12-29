@@ -253,6 +253,51 @@ fn trim_history(body: &mut Value, initial: u64, target: u64, max_chars: u64) -> 
     Ok(())
 }
 
+// Apply the advertised context window only to new standard quotes. Preserve
+// the original request when the server's spending cap already makes it fit.
+pub(super) fn fit_output(body: &mut Value, offer: &Value, cap: u64) -> Result<u64> {
+    let bound = input_bound(body)?;
+    let affordable = output_budget(offer, cap, bound)?;
+    let Some(window) = offer["coding"].get("context_tokens") else {
+        return Ok(bound);
+    };
+    let window = window
+        .as_u64()
+        .filter(|n| *n > 0)
+        .context("Invalid coding context limit. No payment submitted")?;
+    let requested = requested_output(body, offer)?.min(affordable);
+    if requested <= window.saturating_sub(bound) {
+        return Ok(bound);
+    }
+
+    // The output field itself counts toward the canonical input bound.
+    // Find the largest fitting value, including when the field was absent.
+    let field = if body.get("max_completion_tokens").is_some() {
+        "max_completion_tokens"
+    } else {
+        "max_tokens"
+    };
+    let mut low = 0;
+    let mut high = requested;
+    while low < high {
+        let candidate = low + (high - low).div_ceil(2);
+        body[field] = json!(candidate);
+        if candidate <= window.saturating_sub(input_bound(body)?) {
+            low = candidate;
+        } else {
+            high = candidate - 1;
+        }
+    }
+    ensure!(
+        low > 0,
+        "Coding context full. Start a fresh session or reduce tools. No payment submitted"
+    );
+    body[field] = json!(low);
+    let bound = input_bound(body)?;
+    output_budget(offer, cap, bound)?;
+    Ok(bound)
+}
+
 pub(super) fn output_budget(offer: &Value, cap: u64, bound: u64) -> Result<u64> {
     let rate = rates(offer)?;
     let available = cap

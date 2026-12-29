@@ -299,9 +299,7 @@ impl Gateway {
             );
             None
         } else {
-            let n = metered::input_bound(&body)?;
-            metered::output_budget(&offer, cap, n)?;
-            Some(n)
+            Some(metered::fit_output(&mut body, &offer, cap)?)
         };
         if amount > 1 {
             self.check_refresh(amount).await?;

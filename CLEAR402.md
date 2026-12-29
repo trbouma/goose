@@ -464,3 +464,9 @@ The compact recipe leaves room for tools in the 8,192-token context.
 Ask for focused edits and short tool results. Start a fresh session with
 a short handoff if the gateway declines a large request before payment.
 For pending payments use the existing recovery commands before retrying.
+
+When a metered coding offer advertises a context window, standard and
+credit-aware modes automatically reduce the requested answer length to fit
+the remaining space before asking for a quote. Goose keeps the spending
+ceiling in place. Shorter answers are billed on actual usage. If even one
+output token cannot fit, start a fresh session with a short handoff.

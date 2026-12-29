@@ -1981,3 +1981,92 @@ fn clear402_coding_filters_capabilities_and_binds_new_metered_routes() {
     discovery::clamp(&mut short, 4096).unwrap();
     assert_eq!(short["max_tokens"], 120);
 }
+
+fn clock_follow_up() -> Value {
+    let mut b = json!({
+        "model":"qwen3:8b", "stream":false, "max_tokens":2048,
+        "tools":[{"type":"function","function":{"name":"write","parameters":{"type":"object","properties":{"content":{"type":"string"}}}}}],
+        "messages":[
+            {"role":"system","content":""},
+            {"role":"user","content":"Create a clock."},
+            {"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"write","arguments":json!({"content":"x".repeat(1311)}).to_string()}}]},
+            {"role":"tool","tool_call_id":"call_1","content":"Saved index.html"}
+        ]
+    });
+    let padding = 7275 - metered::input_bound(&b).unwrap();
+    b["messages"][0]["content"] = json!("a".repeat(padding as usize));
+    b
+}
+
+#[test]
+fn clear402_context_window_preserves_tools_and_respects_smaller_limits() {
+    let mut rates = offer();
+    rates["output_limit"] = json!(2048);
+    rates["pricing"] = json!("metered-v2");
+    rates["input_per_million"] = json!(0);
+    rates["cached_input_per_million"] = json!(0);
+    rates["output_per_million"] = json!(500_000);
+    rates["usage_fields"] = json!([
+        "prompt_tokens",
+        "completion_tokens",
+        "prompt_tokens_details.cached_tokens"
+    ]);
+    let original = clock_follow_up();
+    let mut b = original.clone();
+    metered::fit_output(&mut b, &rates, 563).unwrap();
+    assert_eq!(b, original);
+    rates["coding"]["context_tokens"] = json!(8192);
+    let bound = metered::fit_output(&mut b, &rates, 563).unwrap();
+    assert_eq!(bound, 7274);
+    assert_eq!(b["max_tokens"], 918);
+    assert_eq!(b["messages"], original["messages"]);
+    assert_eq!(b["tools"], original["tools"]);
+    assert_eq!(metered::fit_output(&mut b, &rates, 563).unwrap(), bound);
+
+    for field in [None, Some("max_completion_tokens")] {
+        let mut b = original.clone();
+        b.as_object_mut().unwrap().remove("max_tokens");
+        if let Some(name) = field {
+            b[name] = json!(2048);
+        }
+        let bound = metered::fit_output(&mut b, &rates, 563).unwrap();
+        assert_eq!(
+            bound + b[field.unwrap_or("max_tokens")].as_u64().unwrap(),
+            8192
+        );
+        assert_eq!(b.get("max_tokens").is_some(), field.is_none());
+    }
+    let mut b = original.clone();
+    b["max_tokens"] = json!(80);
+    metered::fit_output(&mut b, &rates, 563).unwrap();
+    assert_eq!(b["max_tokens"], 80);
+    // The existing price ceiling already limits this offer to fewer tokens.
+    let mut b = original.clone();
+    metered::fit_output(&mut b, &rates, 8).unwrap();
+    assert_eq!(b, original);
+    rates["coding"]["context_tokens"] = json!(7273);
+    let mut single = original.clone();
+    assert_eq!(metered::fit_output(&mut single, &rates, 563).unwrap(), 7272);
+    assert_eq!(single["max_tokens"], 1);
+    for limit in [json!(7272), json!(0), json!("8192"), Value::Null] {
+        rates["coding"]["context_tokens"] = limit;
+        let err = metered::fit_output(&mut original.clone(), &rates, 563).unwrap_err();
+        assert!(err.to_string().contains("No payment submitted"));
+    }
+}
+
+#[tokio::test]
+#[ignore = "Explicit opt-in for an unpaid Boumster clock follow-up quote"]
+async fn clear402_public_clock_follow_up() {
+    let mut api = Gateway::new().unwrap();
+    api.context_policy = Some("standard".into());
+    let p = api
+        .prepare(clock_follow_up(), 563, Some(1024))
+        .await
+        .unwrap();
+    let t = p.metering.unwrap();
+    assert_eq!(t["max_charge"], 563);
+    assert_eq!(t["max_tokens"], 918);
+    assert_eq!(t["input_bound"], 7274);
+    assert_eq!(p.body["max_tokens"], 918);
+}
